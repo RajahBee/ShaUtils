@@ -23,8 +23,22 @@
         </Grid.RowDefinitions>
 
         <!-- Row 0: Header -->
-        <TextBlock Grid.Row="0" Text="ShaUtils: .sha256 files made simple."
-                   HorizontalAlignment="Center" FontSize="24" Margin="10"/>
+        <Grid Grid.Row="0" Margin="10">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <!-- Spacer to balance/center the header text -->
+            <Border Grid.Column="0" Width="150" Visibility="Hidden"/>
+            
+            <TextBlock Grid.Column="1" Text="ShaUtils: .sha256 files made simple."
+                       HorizontalAlignment="Center" FontSize="24"/>
+            
+            <Button x:Name="StartMenuIntegrationButton" Grid.Column="2" 
+                    Content="Add to Start Menu" Padding="10,5" Width="150"
+                    Click="StartMenuIntegrationButton_Click" VerticalAlignment="Center"/>
+        </Grid>
 
         <!-- Row 1: Folder Comparison Button Row -->
         <Button x:Name="CompareFoldersButton" Grid.Row="1" 

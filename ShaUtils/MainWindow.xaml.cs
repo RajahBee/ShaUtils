@@ -16,8 +16,8 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
-
-
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
 namespace ShaUtils
 {
     // --- NEW: Progress Reporting Classes for Incremental Hashing ---
@@ -267,6 +267,7 @@ namespace ShaUtils
 
         private void Window_Loaded(object sender, RoutedEventArgs e)
         {
+            InitializeStartMenuButton();
             AutoSelectDescendants = AutoSelectDescendantsCheckBox.IsChecked ?? true;
             AutoSelectDescendantsCheckBox.Checked += AutoSelectDescendantsCheckBox_Checked;
             AutoSelectDescendantsCheckBox.Unchecked += AutoSelectDescendantsCheckBox_Unchecked;
@@ -2349,7 +2350,11 @@ namespace ShaUtils
                 bool isBold = bold;
                 if (foreground == null)
                 {
-                    if (message.Contains("Successful comparison. No errors."))
+                    if (message.StartsWith("access denied", StringComparison.OrdinalIgnoreCase))
+                    {
+                        foreground = Brushes.Goldenrod;
+                    }
+                    else if (message.Contains("Successful comparison. No errors."))
                     {
                         foreground = Brushes.DarkCyan;
                         isBold = true;
@@ -2577,5 +2582,284 @@ namespace ShaUtils
 
             return metadataMap;
         }
+
+        #region Start Menu Integration
+
+        private void InitializeStartMenuButton()
+        {
+            try
+            {
+                string shortcutPath = GetShortcutPath();
+                string installedExe = GetInstalledExePath();
+                bool shortcutExists = File.Exists(shortcutPath);
+                bool exeExists = File.Exists(installedExe);
+
+                LogMessage($"[Start Menu Diagnostics] Shortcut: {shortcutPath} (Exists: {shortcutExists})");
+                LogMessage($"[Start Menu Diagnostics] Installed Exe: {installedExe} (Exists: {exeExists})");
+
+                if (shortcutExists && exeExists)
+                {
+                    StartMenuIntegrationButton.Content = "Remove from Start Menu";
+                }
+                else
+                {
+                    StartMenuIntegrationButton.Content = "Add to Start Menu";
+                }
+            }
+            catch (Exception ex)
+            {
+                LogMessage($"[Start Menu Error] Error initializing button: {ex.Message}");
+            }
+        }
+
+        private void StartMenuIntegrationButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (IsInstalled())
+            {
+                UninstallStartMenuShortcut();
+            }
+            else
+            {
+                InstallStartMenuShortcut();
+            }
+        }
+
+        private static string GetInstalledExePath()
+        {
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Programs", "ShaUtils", "ShaUtils.exe");
+        }
+
+        private static string GetShortcutPath()
+        {
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.Programs),
+                "ShaUtils.lnk");
+        }
+
+        private static bool IsInstalled()
+        {
+            try
+            {
+                return File.Exists(GetShortcutPath()) && File.Exists(GetInstalledExePath());
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool IsRunningFromInstalledPath()
+        {
+            string? currentExe = Environment.ProcessPath;
+            if (string.IsNullOrEmpty(currentExe)) return false;
+
+            string installedExe = GetInstalledExePath();
+            return string.Equals(
+                Path.GetFullPath(currentExe),
+                Path.GetFullPath(installedExe),
+                StringComparison.OrdinalIgnoreCase);
+        }
+
+        private void InstallStartMenuShortcut()
+        {
+            var dialog = new StartMenuDialog { Owner = this };
+            dialog.ConfigureForInstall();
+            if (dialog.ShowDialog() == true)
+            {
+                try
+                {
+                    string? currentExe = Environment.ProcessPath;
+                    if (string.IsNullOrEmpty(currentExe))
+                    {
+                        string errMsg = "Could not determine current executable path.";
+                        MessageBox.Show(errMsg, "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                        LogMessage($"[Start Menu Error] {errMsg}", Brushes.Red, bold: false);
+                        return;
+                    }
+
+                    string installedExe = GetInstalledExePath();
+                    string installedDir = Path.GetDirectoryName(installedExe)!;
+
+                    // Ensure target directory exists
+                    if (!Directory.Exists(installedDir))
+                    {
+                        Directory.CreateDirectory(installedDir);
+                    }
+
+                    // Copy executable
+                    File.Copy(currentExe, installedExe, overwrite: true);
+
+                    // Create shortcut
+                    CreateShortcut(installedExe, GetShortcutPath());
+
+                    MessageBox.Show("ShaUtils has been added to your Start Menu!", "Success", MessageBoxButton.OK, MessageBoxImage.Information);
+                    LogMessage("[Start Menu] Integration added successfully.", Brushes.DarkCyan, bold: true);
+                    InitializeStartMenuButton();
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show($"Failed to add to Start Menu: {ex.Message}", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                    LogMessage($"[Start Menu Error] Failed to add: {ex.Message}", Brushes.Red, bold: false);
+                }
+            }
+        }
+
+        private void UninstallStartMenuShortcut()
+        {
+            bool runningFromInstalled = IsRunningFromInstalledPath();
+            var dialog = new StartMenuDialog { Owner = this };
+            dialog.ConfigureForUninstall();
+
+            // If we are not running from the installed directory, the user already has this portable copy,
+            // so we don't need to offer to save another copy to the Downloads folder.
+            if (!runningFromInstalled)
+            {
+                dialog.DownloadsFolderCheckBox.Visibility = Visibility.Collapsed;
+            }
+
+            if (dialog.ShowDialog() == true)
+            {
+                try
+                {
+                    // 1. Move to Downloads if checked (only when running installed app)
+                    if (runningFromInstalled && dialog.MoveToDownloadsChecked)
+                    {
+                        string? currentExe = Environment.ProcessPath;
+                        if (string.IsNullOrEmpty(currentExe))
+                        {
+                            MessageBox.Show("Could not determine current executable path.", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                            return;
+                        }
+
+                        string downloadsDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+                        string destPath = Path.Combine(downloadsDir, "ShaUtils.exe");
+                        
+                        // Handle naming collisions
+                        int counter = 1;
+                        while (File.Exists(destPath))
+                        {
+                            destPath = Path.Combine(downloadsDir, $"ShaUtils ({counter}).exe");
+                            counter++;
+                        }
+
+                        File.Copy(currentExe, destPath, overwrite: false);
+                        MessageBox.Show($"A copy of ShaUtils has been saved to:\n{destPath}", "Saved Copy", MessageBoxButton.OK, MessageBoxImage.Information);
+                    }
+
+                    // 2. Delete the Start Menu shortcut
+                    string shortcutPath = GetShortcutPath();
+                    if (File.Exists(shortcutPath))
+                    {
+                        File.Delete(shortcutPath);
+                    }
+
+                    // 3. Handle file deletion
+                    string installedExe = GetInstalledExePath();
+                    string installedDir = Path.GetDirectoryName(installedExe)!;
+
+                    if (runningFromInstalled)
+                    {
+                        LogMessage("[Start Menu] Integration removed, shutting down for cleanup.", Brushes.DarkCyan, bold: true);
+                        // Spawn a detached CMD process to delete this executable and its parent folder after exit.
+                        string cmdArgs = $"/C timeout /T 1 & del /F /Q \"{installedExe}\" & rmdir \"{installedDir}\"";
+                        
+                        var startInfo = new System.Diagnostics.ProcessStartInfo
+                        {
+                            FileName = "cmd.exe",
+                            Arguments = cmdArgs,
+                            CreateNoWindow = true,
+                            UseShellExecute = false
+                        };
+
+                        System.Diagnostics.Process.Start(startInfo);
+                        
+                        // Exit the application immediately so files are unlocked.
+                        Application.Current.Shutdown();
+                    }
+                    else
+                    {
+                        // We are running from a portable location. Just delete the installed file directly!
+                        if (File.Exists(installedExe))
+                        {
+                            File.Delete(installedExe);
+                        }
+                        if (Directory.Exists(installedDir))
+                        {
+                            try { Directory.Delete(installedDir); } catch { }
+                        }
+
+                        MessageBox.Show("ShaUtils has been removed from your Start Menu.", "Removed", MessageBoxButton.OK, MessageBoxImage.Information);
+                        LogMessage("[Start Menu] Integration removed successfully.", Brushes.DarkCyan, bold: true);
+                        InitializeStartMenuButton();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show($"Failed to remove from Start Menu: {ex.Message}", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                    LogMessage($"[Start Menu Error] Failed to remove: {ex.Message}", Brushes.Red, bold: false);
+                }
+            }
+        }
+
+        private static void CreateShortcut(string targetPath, string shortcutPath)
+        {
+            var link = (IShellLinkW)new ShellLinkClass();
+            link.SetPath(targetPath);
+            link.SetWorkingDirectory(Path.GetDirectoryName(targetPath)!);
+            var file = (IPersistFile)link;
+            file.Save(shortcutPath, false);
+        }
+
+        [ComImport]
+        [Guid("000214F9-0000-0000-C000-000000000046")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IShellLinkW
+        {
+            void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder pszFile, int cchMaxPath, out WIN32_FIND_DATAW pfd, int fFlags);
+            void GetIDList(out IntPtr ppidl);
+            void SetIDList(IntPtr pidl);
+            void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder pszName, int cchMaxName);
+            void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+            void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder pszDir, int cchMaxPath);
+            void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string pszDir);
+            void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder pszArgs, int cchMaxPath);
+            void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string pszArgs);
+            void GetHotkey(out short pwHotkey);
+            void SetHotkey(short wHotkey);
+            void GetShowCmd(out int piShowCmd);
+            void SetShowCmd(int iShowCmd);
+            void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder pszIconPath, int cchIconPath, out int piIcon);
+            void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string pszIconPath, int iIcon);
+            void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string pszPathRel, int dwReserved);
+            void Resolve(IntPtr hwnd, int fFlags);
+            void SetPath([MarshalAs(UnmanagedType.LPWStr)] string pszFile);
+        }
+
+        [ComImport]
+        [Guid("00021401-0000-0000-C000-000000000046")]
+        private class ShellLinkClass
+        {
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WIN32_FIND_DATAW
+        {
+            public uint dwFileAttributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME ftCreationTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME ftLastAccessTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME ftLastWriteTime;
+            public uint nFileSizeHigh;
+            public uint nFileSizeLow;
+            public uint dwReserved0;
+            public uint dwReserved1;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string cFileName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+            public string cAlternateFileName;
+        }
+
+        #endregion
     }
 }
