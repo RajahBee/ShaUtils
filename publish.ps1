@@ -1,1 +1,1 @@
-dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o "..\ShaUtils published executable"
+dotnet publish ShaUtils/ShaUtils.csproj -c Release -r win-x64 /p:PublishSingleFile=true /p:SelfContained=true /p:IncludeNativeLibrariesForSelfExtract=true /p:PublishTrimmed=false -o "..\ShaUtils published executable"
