@@ -6,6 +6,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -258,6 +259,16 @@ namespace ShaUtils
         public MainWindow(IEnumerable<string> selectedPaths)
         {
             InitializeComponent();
+
+            // Set dynamic version title from compilation metadata
+            var versionAttr = typeof(MainWindow).Assembly
+                .GetCustomAttributes<AssemblyMetadataAttribute>()
+                .FirstOrDefault(a => a.Key == "CustomVersion");
+            if (versionAttr != null)
+            {
+                Title = $"ShaUtils Ver. {versionAttr.Value}";
+            }
+
             _initialPaths = selectedPaths;
             _explicitlySelectedPaths = new HashSet<string>(selectedPaths.Select(p => p.Trim('"').TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)), StringComparer.OrdinalIgnoreCase);
             ActiveTasksItemsControl.ItemsSource = _workerSlots;

@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
@@ -17,6 +17,19 @@
 
   <ItemGroup>
     <Content Include="Assets\ShaUtilsIcon.ico" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <BuildDays>$([System.DateTime]::Now.Subtract($([System.DateTime]::Parse("2026-08-01"))).Days)</BuildDays>
+    <BuildMinutes>$([System.Convert]::ToInt32($([System.DateTime]::Now.TimeOfDay.TotalMinutes)))</BuildMinutes>
+    <CustomVersion>$(BuildDays).$(BuildMinutes)</CustomVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>CustomVersion</_Parameter1>
+      <_Parameter2>$(CustomVersion)</_Parameter2>
+    </AssemblyAttribute>
   </ItemGroup>
 
 </Project>
