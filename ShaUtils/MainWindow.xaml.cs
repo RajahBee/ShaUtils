@@ -2723,19 +2723,12 @@ namespace ShaUtils
             var dialog = new StartMenuDialog { Owner = this };
             dialog.ConfigureForUninstall();
 
-            // If we are not running from the installed directory, the user already has this portable copy,
-            // so we don't need to offer to save another copy to the Downloads folder.
-            if (!runningFromInstalled)
-            {
-                dialog.DownloadsFolderCheckBox.Visibility = Visibility.Collapsed;
-            }
-
             if (dialog.ShowDialog() == true)
             {
                 try
                 {
-                    // 1. Move to Downloads if checked (only when running installed app)
-                    if (runningFromInstalled && dialog.MoveToDownloadsChecked)
+                    // 1. Move to Downloads if checked
+                    if (dialog.MoveToDownloadsChecked)
                     {
                         string? currentExe = Environment.ProcessPath;
                         if (string.IsNullOrEmpty(currentExe))
