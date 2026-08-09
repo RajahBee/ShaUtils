@@ -20,9 +20,10 @@
   </ItemGroup>
 
   <PropertyGroup>
-    <BuildDays>$([System.DateTime]::Now.Subtract($([System.DateTime]::Parse("2026-08-01"))).Days)</BuildDays>
+    <BuildYear>$([MSBuild]::Subtract($([System.DateTime]::Now.Year), 2025))</BuildYear>
+    <BuildDayOfYear>$([System.DateTime]::Now.DayOfYear)</BuildDayOfYear>
     <BuildMinutes>$([System.Convert]::ToInt32($([System.DateTime]::Now.TimeOfDay.TotalMinutes)))</BuildMinutes>
-    <CustomVersion>$(BuildDays).$(BuildMinutes)</CustomVersion>
+    <CustomVersion>$(BuildYear).$(BuildDayOfYear).$(BuildMinutes)</CustomVersion>
   </PropertyGroup>
 
   <ItemGroup>
