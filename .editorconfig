@@ -1,0 +1,5 @@
+root = true
+
+[*.cs]
+# Promote code-quality and style suggestions to warnings so they surface during build
+dotnet_diagnostic.CA1860.severity = warning
