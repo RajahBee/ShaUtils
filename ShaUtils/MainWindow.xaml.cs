@@ -163,7 +163,7 @@ namespace ShaUtils
                             current.IsChecked = newValue;
                         }
 
-                        if (current.Children.Any() && !current.HasDummyChild)
+                        if (current.Children.Count > 0 && !current.HasDummyChild)
                         {
                             foreach (var child in current.Children)
                             {
@@ -193,7 +193,7 @@ namespace ShaUtils
         internal void UpdateParentCheckState()
         {
             if (this.IsDirectory && this.HasDummyChild) return;
-            if (!Children.Any()) return;
+            if (Children.Count == 0) return;
             bool? allChildrenChecked = true;
             bool? allChildrenUnchecked = true;
             foreach (var child in Children)
@@ -1200,7 +1200,6 @@ namespace ShaUtils
             {
                 var type = reviewDialog.SelectedComparisonType;
                 var action = reviewDialog.SelectedSha256Action;
-                var fileOption = reviewDialog.SelectedSha256FileOption;
 
                 if (type != ComparisonType.NamesSizesAndDates && type != ComparisonType.Crc64 && type != ComparisonType.Sha256)
                 {
@@ -1262,6 +1261,10 @@ namespace ShaUtils
                     LogMessage($"Folder 1: {firstFolder}");
                     LogMessage($"Folder 2: {secondFolder}");
                     LogMessage($"Comparison Type: {type}");
+                    if (type == ComparisonType.Sha256)
+                    {
+                        LogMessage($"SHA256 Option: {action}");
+                    }
 
                     bool skipLargeFiles = false;
                     Application.Current.Dispatcher.Invoke(() => skipLargeFiles = SkipLargeFilesCheckBox.IsChecked ?? false);
@@ -1586,28 +1589,74 @@ namespace ShaUtils
                         {
                             var mismatchesSha = new ConcurrentBag<string>();
                             var filesToHash = new List<FileComparisonMetadata>();
+                            bool generateShaFiles = action == Sha256Action.GenerateOverwriteHidden || action == Sha256Action.GenerateOverwriteVisible;
 
-                            // 1. Filter out .sha256 files if we are ignoring them
-                            if (action != Sha256Action.CompareIncludeSha)
+                            // 1. Collect and remove .sha256 metadata files from content comparison; delete them if requested.
+                            var shaKeysA = filesA.Keys.Where(k => k.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase)).ToList();
+                            var shaKeysB = filesB.Keys.Where(k => k.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase)).ToList();
+                            var shaPathsA = shaKeysA.Select(k => filesA[k].FullPath).ToList();
+                            var shaPathsB = shaKeysB.Select(k => filesB[k].FullPath).ToList();
+
+                            if (action == Sha256Action.DeleteExisting)
                             {
-                                var keysToRemoveA = filesA.Keys.Where(k => k.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase)).ToList();
-                                foreach (var key in keysToRemoveA) filesA.Remove(key);
-
-                                var keysToRemoveB = filesB.Keys.Where(k => k.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase)).ToList();
-                                foreach (var key in keysToRemoveB) filesB.Remove(key);
+                                progress.Report(new ProgressReport { Type = ProgressReport.ReportType.StatusMessage, Message = "Deleting existing .sha256 files in both folders..." });
+                                int deletedCount = DeleteExistingSha256Files(shaPathsA.Concat(shaPathsB), progress);
+                                progress.Report(new ProgressReport { Type = ProgressReport.ReportType.StatusMessage, Message = $"Deleted {deletedCount} existing .sha256 file(s)." });
                             }
 
-                            // 2. If we should use/include existing .sha256 files, load them first
-                            if (action == Sha256Action.CompareIncludeSha || action == Sha256Action.CompareExcludeSha || (action == Sha256Action.UseOrCreateSha && fileOption == Sha256FileOption.UseExisting))
+                            foreach (var key in shaKeysA) filesA.Remove(key);
+                            foreach (var key in shaKeysB) filesB.Remove(key);
+
+                            // 2. For CompareExistingOnly, load and audit .sha256 coverage before doing anything else.
+                            Sha256AuditResult? auditA = null;
+                            Sha256AuditResult? auditB = null;
+                            if (action == Sha256Action.CompareExistingOnly)
                             {
-                                progress.Report(new ProgressReport { Type = ProgressReport.ReportType.StatusMessage, Message = "Loading existing SHA256 hashes..." });
-                                LoadExistingSha256Hashes(filesA);
-                                LoadExistingSha256Hashes(filesB);
+                                progress.Report(new ProgressReport { Type = ProgressReport.ReportType.StatusMessage, Message = "Loading and auditing existing .sha256 files..." });
+                                auditA = LoadExistingSha256HashesWithAudit(filesA, shaPathsA);
+                                auditB = LoadExistingSha256HashesWithAudit(filesB, shaPathsB);
+
+                                if (auditA.MissingCount > 0 || auditB.MissingCount > 0)
+                                {
+                                    progress.Report(new ProgressReport
+                                    {
+                                        Type = ProgressReport.ReportType.StatusMessage,
+                                        Message = $"Comparison aborted: incomplete .sha256 coverage (missing hashes: {auditA.MissingCount} in Folder A, {auditB.MissingCount} in Folder B)."
+                                    });
+
+                                    Application.Current.Dispatcher.Invoke(() =>
+                                    {
+                                        ReportErrors("Missing .sha256 entries in Folder A", auditA.MissingSamples);
+                                        ReportErrors("Missing .sha256 entries in Folder B", auditB.MissingSamples);
+
+                                        string abortMessage =
+                                            "Comparison aborted because existing .sha256 files do not cover all files on disk.\n\n" +
+                                            $"Missing hashes in Folder A: {auditA.MissingCount}\n" +
+                                            $"Missing hashes in Folder B: {auditB.MissingCount}\n\n" +
+                                            "Generate complete .sha256 files for both folders or choose an option that hashes files on disk.";
+                                        MessageBox.Show(this, abortMessage, "Incomplete .sha256 Coverage", MessageBoxButton.OK, MessageBoxImage.Error);
+                                    });
+                                    return;
+                                }
+
+                                if (auditA.OrphanCount > 0 || auditB.OrphanCount > 0)
+                                {
+                                    progress.Report(new ProgressReport
+                                    {
+                                        Type = ProgressReport.ReportType.StatusMessage,
+                                        Message = $"Warning: stale .sha256 entries found for files missing on disk ({auditA.OrphanCount} in Folder A, {auditB.OrphanCount} in Folder B). Continuing comparison of existing files."
+                                    });
+                                    Application.Current.Dispatcher.Invoke(() =>
+                                    {
+                                        ReportErrors("Stale .sha256 entries in Folder A (missing on disk)", auditA.OrphanSamples);
+                                        ReportErrors("Stale .sha256 entries in Folder B (missing on disk)", auditB.OrphanSamples);
+                                    });
+                                }
                             }
 
                             progress.Report(new ProgressReport { Type = ProgressReport.ReportType.StatusMessage, Message = "Matching files and running size pre-checks..." });
 
-                            // Phase 1: Match A to B and determine what needs hashing
+                            // Phase 1: Match A to B and determine which files need disk hashing
                             foreach (var kvp in filesA)
                             {
                                 gracefulToken.ThrowIfCancellationRequested();
@@ -1618,25 +1667,28 @@ namespace ShaUtils
                                 {
                                     if (metaA.Size == metaB.Size)
                                     {
-                                        if (string.IsNullOrEmpty(metaA.Sha256Hash)) filesToHash.Add(metaA);
-                                        if (string.IsNullOrEmpty(metaB.Sha256Hash)) filesToHash.Add(metaB);
+                                        if (action != Sha256Action.CompareExistingOnly)
+                                        {
+                                            filesToHash.Add(metaA);
+                                            filesToHash.Add(metaB);
+                                        }
                                     }
                                     else
                                     {
                                         mismatchesSha.Add($"{relativePath} (size differs: {FormatFileSize(metaA.Size)} vs {FormatFileSize(metaB.Size)})");
-                                        if (action == Sha256Action.UseOrCreateSha)
+                                        if (generateShaFiles)
                                         {
-                                            if (string.IsNullOrEmpty(metaA.Sha256Hash)) filesToHash.Add(metaA);
-                                            if (string.IsNullOrEmpty(metaB.Sha256Hash)) filesToHash.Add(metaB);
+                                            filesToHash.Add(metaA);
+                                            filesToHash.Add(metaB);
                                         }
                                     }
                                 }
                                 else
                                 {
                                     onlyInA.Add(relativePath);
-                                    if (action == Sha256Action.UseOrCreateSha)
+                                    if (generateShaFiles)
                                     {
-                                        if (string.IsNullOrEmpty(metaA.Sha256Hash)) filesToHash.Add(metaA);
+                                        filesToHash.Add(metaA);
                                     }
                                 }
                             }
@@ -1651,9 +1703,9 @@ namespace ShaUtils
                                 if (!filesA.ContainsKey(relativePath))
                                 {
                                     onlyInB.Add(relativePath);
-                                    if (action == Sha256Action.UseOrCreateSha)
+                                    if (generateShaFiles)
                                     {
-                                        if (string.IsNullOrEmpty(metaB.Sha256Hash)) filesToHash.Add(metaB);
+                                        filesToHash.Add(metaB);
                                     }
                                 }
                             }
@@ -1688,7 +1740,8 @@ namespace ShaUtils
                                                 Type = ProgressReport.ReportType.SlotUpdate,
                                                 UpdateType = ProgressReport.SlotUpdateType.Started,
                                                 SlotIndex = slotIndex,
-                                                FileName = meta.RelativePath,
+                                                // Include the root folder name so files from Folder A and Folder B are distinguishable in the progress list.
+                                                FileName = meta.DisplayPath,
                                                 FileSize = FormatFileSize(meta.Size),
                                                 FullFileSize = meta.Size
                                             });
@@ -1769,13 +1822,12 @@ namespace ShaUtils
                                 });
                             }
 
-                            if (action == Sha256Action.UseOrCreateSha)
+                            if (generateShaFiles)
                             {
-                                progress.Report(new ProgressReport { Type = ProgressReport.ReportType.StatusMessage, Message = "Saving/updating .sha256 files..." });
-                                bool makeHidden = fileOption == Sha256FileOption.OverwriteHidden;
-                                bool overwrite = fileOption != Sha256FileOption.UseExisting;
-                                SaveSha256Files(filesA, makeHidden, overwrite);
-                                SaveSha256Files(filesB, makeHidden, overwrite);
+                                progress.Report(new ProgressReport { Type = ProgressReport.ReportType.StatusMessage, Message = "Saving/overwriting .sha256 files..." });
+                                bool makeHidden = action == Sha256Action.GenerateOverwriteHidden;
+                                SaveSha256Files(filesA, makeHidden, overwrite: true);
+                                SaveSha256Files(filesB, makeHidden, overwrite: true);
                             }
 
                             progress.Report(new ProgressReport { Type = ProgressReport.ReportType.StatusMessage, Message = "Comparing SHA256 hashes..." });
@@ -1810,9 +1862,14 @@ namespace ShaUtils
                             progress.Report(new ProgressReport { Type = ProgressReport.ReportType.StatusMessage, Message = $"Only in Folder A: {onlyInA.Count}" });
                             progress.Report(new ProgressReport { Type = ProgressReport.ReportType.StatusMessage, Message = $"Only in Folder B: {onlyInB.Count}" });
 
-                            if (mismatchesSha.IsEmpty && onlyInA.Count == 0 && onlyInB.Count == 0)
+                            bool hasStaleShaEntries = (auditA?.OrphanCount ?? 0) > 0 || (auditB?.OrphanCount ?? 0) > 0;
+                            if (mismatchesSha.IsEmpty && onlyInA.Count == 0 && onlyInB.Count == 0 && !hasStaleShaEntries)
                             {
                                 progress.Report(new ProgressReport { Type = ProgressReport.ReportType.StatusMessage, Message = "Successful comparison. No errors." });
+                            }
+                            else if (mismatchesSha.IsEmpty && onlyInA.Count == 0 && onlyInB.Count == 0 && hasStaleShaEntries)
+                            {
+                                progress.Report(new ProgressReport { Type = ProgressReport.ReportType.StatusMessage, Message = "Comparison complete with stale .sha256 entry warnings." });
                             }
 
                             // Report detailed errors (up to 5 samples each)
@@ -1831,9 +1888,16 @@ namespace ShaUtils
                                                    $"Mismatches (Size/SHA256): {mismatchesSha.Count}\n" +
                                                    $"Only in Folder A: {onlyInA.Count}\n" +
                                                    $"Only in Folder B: {onlyInB.Count}";
+                            if (hasStaleShaEntries)
+                            {
+                                summaryMessage += $"\n\nWarning: Stale .sha256 entries found for files missing on disk:\n" +
+                                                  $"Folder A: {auditA?.OrphanCount ?? 0}\n" +
+                                                  $"Folder B: {auditB?.OrphanCount ?? 0}";
+                            }
                             Application.Current.Dispatcher.Invoke(() =>
                             {
-                                MessageBox.Show(this, summaryMessage, "SHA256 Comparison Complete", MessageBoxButton.OK, MessageBoxImage.Information);
+                                MessageBoxImage summaryIcon = hasStaleShaEntries ? MessageBoxImage.Warning : MessageBoxImage.Information;
+                                MessageBox.Show(this, summaryMessage, "SHA256 Comparison Complete", MessageBoxButton.OK, summaryIcon);
                             });
                         }
                     }, gracefulToken);
@@ -2281,7 +2345,7 @@ namespace ShaUtils
 
         private static void UpdateChildrenAndParentCheckStates(FileSystemItem item)
         {
-            if (item.IsDirectory && item.Children.Any() && !item.HasDummyChild)
+            if (item.IsDirectory && item.Children.Count > 0 && !item.HasDummyChild)
             {
                 foreach (var child in item.Children)
                 {
@@ -2487,8 +2551,61 @@ namespace ShaUtils
             }
         }
 
-        private void LoadExistingSha256Hashes(Dictionary<string, FileComparisonMetadata> files)
+        /// <summary>
+        /// Deletes the specified .sha256 files from disk, clearing ReadOnly/Hidden attributes if necessary.
+        /// </summary>
+        /// <param name="sha256Paths">Full paths of the .sha256 files to delete.</param>
+        /// <param name="progress">Progress reporter for logging deletion failures.</param>
+        /// <returns>The number of files successfully deleted.</returns>
+        private static int DeleteExistingSha256Files(IEnumerable<string> sha256Paths, IProgress<ProgressReport> progress)
         {
+            int deletedCount = 0;
+            foreach (string path in sha256Paths)
+            {
+                try
+                {
+                    if (File.Exists(path))
+                    {
+                        File.SetAttributes(path, File.GetAttributes(path) & ~FileAttributes.ReadOnly & ~FileAttributes.Hidden);
+                        File.Delete(path);
+                        deletedCount++;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    progress.Report(new ProgressReport
+                    {
+                        Type = ProgressReport.ReportType.StatusMessage,
+                        Message = $"Error deleting '{path}': {ex.Message}"
+                    });
+                }
+            }
+            return deletedCount;
+        }
+
+        /// <summary>
+        /// Summarizes coverage and stale-entry findings when loading existing .sha256 files.
+        /// </summary>
+        private sealed class Sha256AuditResult
+        {
+            public int MissingCount { get; set; }
+            public List<string> MissingSamples { get; } = [];
+            public int OrphanCount { get; set; }
+            public List<string> OrphanSamples { get; } = [];
+        }
+
+        /// <summary>
+        /// Loads hashes from existing .sha256 files into <paramref name="files"/> while auditing for missing coverage and orphan entries.
+        /// </summary>
+        /// <param name="files">Map of relative paths to file metadata (excluding .sha256 files).</param>
+        /// <param name="discoveredSha256Paths">All .sha256 file paths discovered during the folder scan.</param>
+        /// <returns>An audit result detailing files missing hashes and .sha256 entries with no file on disk.</returns>
+        private Sha256AuditResult LoadExistingSha256HashesWithAudit(Dictionary<string, FileComparisonMetadata> files, IEnumerable<string> discoveredSha256Paths)
+        {
+            var result = new Sha256AuditResult();
+            var checkedShaFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // 1. Check every directory that has files on disk for complete .sha256 coverage and orphan entries.
             var filesByDir = files.Values.GroupBy(f => Path.GetDirectoryName(f.FullPath) ?? string.Empty);
             foreach (var group in filesByDir)
             {
@@ -2496,34 +2613,105 @@ namespace ShaUtils
                 string dirPath = group.Key;
                 string sha256FileName = Path.GetPathRoot(dirPath) == dirPath ? ".sha256" : Path.GetFileName(dirPath) + ".sha256";
                 string sha256FilePath = Path.Combine(dirPath, sha256FileName);
+                checkedShaFiles.Add(sha256FilePath);
 
-                if (File.Exists(sha256FilePath))
+                var shaEntries = File.Exists(sha256FilePath)
+                    ? ReadSha256File(sha256FilePath)
+                    : new Dictionary<string, Sha256Entry>(StringComparer.OrdinalIgnoreCase);
+
+                var diskFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var file in group)
                 {
-                    var shaEntries = ReadSha256File(sha256FilePath);
-                    foreach (var file in group)
+                    string fileName = Path.GetFileName(file.FullPath);
+                    diskFileNames.Add(fileName);
+
+                    if (shaEntries.TryGetValue(fileName, out var entry) && !string.IsNullOrEmpty(entry.Hash))
                     {
-                        string fileName = Path.GetFileName(file.FullPath);
-                        if (shaEntries.TryGetValue(fileName, out var entry))
-                        {
-                            file.Sha256Hash = entry.Hash;
-                        }
+                        file.Sha256Hash = entry.Hash;
+                    }
+                    else
+                    {
+                        result.MissingCount++;
+                        result.MissingSamples.Add(file.RelativePath);
+                    }
+                }
+
+                foreach (var entryName in shaEntries.Keys)
+                {
+                    if (!diskFileNames.Contains(entryName) && !entryName.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase))
+                    {
+                        result.OrphanCount++;
+                        result.OrphanSamples.Add(Path.Combine(dirPath, entryName));
                     }
                 }
             }
+
+            // 2. Also audit any ShaUtils manifest .sha256 files in directories where all non-.sha256 files were deleted from disk.
+            foreach (string shaPath in discoveredSha256Paths)
+            {
+                if (checkedShaFiles.Contains(shaPath) || !File.Exists(shaPath)) continue;
+
+                string dirPath = Path.GetDirectoryName(shaPath) ?? string.Empty;
+                if (string.IsNullOrEmpty(dirPath)) continue;
+
+                // Ignore unrelated .sha256 files (e.g., archived/external manifests) that do not match this directory's ShaUtils manifest name.
+                string expectedManifestName = Path.GetPathRoot(dirPath) == dirPath ? ".sha256" : Path.GetFileName(dirPath) + ".sha256";
+                if (!string.Equals(Path.GetFileName(shaPath), expectedManifestName, StringComparison.OrdinalIgnoreCase)) continue;
+
+                var shaEntries = ReadSha256File(shaPath);
+                foreach (var entryName in shaEntries.Keys)
+                {
+                    if (!entryName.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase))
+                    {
+                        result.OrphanCount++;
+                        result.OrphanSamples.Add(Path.Combine(dirPath, entryName));
+                    }
+                }
+            }
+
+            return result;
         }
 
+        /// <summary>
+        /// Stores file metadata collected during folder comparison scans.
+        /// </summary>
         private class FileComparisonMetadata
         {
+            /// <summary>Gets or sets the path relative to the compared root folder.</summary>
             public string RelativePath { get; set; } = string.Empty;
+
+            /// <summary>Gets or sets the display path prefixed with the compared root folder name for UI progress rows.</summary>
+            public string DisplayPath { get; set; } = string.Empty;
+
+            /// <summary>Gets or sets the full filesystem path of the file.</summary>
             public string FullPath { get; set; } = string.Empty;
+
+            /// <summary>Gets or sets the file size in bytes.</summary>
             public long Size { get; set; }
+
+            /// <summary>Gets or sets the last write timestamp in UTC.</summary>
             public DateTime LastWriteTimeUtc { get; set; }
+
+            /// <summary>Gets or sets the cached or calculated SHA256 hash string.</summary>
             public string? Sha256Hash { get; set; }
         }
 
+        /// <summary>
+        /// Recursively scans a folder and builds a map of relative paths to file metadata.
+        /// </summary>
+        /// <param name="folderPath">The root folder path to scan.</param>
+        /// <param name="skipLargeFiles">Whether to exclude files matching <see cref="LargeFileExtensions"/>.</param>
+        /// <param name="token">Cancellation token to abort the scan.</param>
+        /// <returns>A case-insensitive dictionary keyed by relative path within <paramref name="folderPath"/>.</returns>
         private async Task<Dictionary<string, FileComparisonMetadata>> ScanFolderAsync(string folderPath, bool skipLargeFiles, CancellationToken token)
         {
             var metadataMap = new Dictionary<string, FileComparisonMetadata>(StringComparer.OrdinalIgnoreCase);
+
+            // Derive the root folder label for UI display, falling back to the drive/root prefix when GetFileName is empty (e.g., "C:\").
+            string trimmedRoot = folderPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string rootFolderName = Path.GetFileName(trimmedRoot);
+            string displayPrefix = string.IsNullOrEmpty(rootFolderName) ? trimmedRoot : rootFolderName;
+
             var dirsToProcess = new Stack<string>();
             dirsToProcess.Push(folderPath);
 
@@ -2547,10 +2735,14 @@ namespace ShaUtils
 
                         var fileInfo = new FileInfo(file);
                         string relativePath = Path.GetRelativePath(folderPath, file);
+                        string displayPath = string.IsNullOrEmpty(displayPrefix)
+                            ? relativePath
+                            : $"{displayPrefix}{Path.DirectorySeparatorChar}{relativePath}";
 
                         metadataMap[relativePath] = new FileComparisonMetadata
                         {
                             RelativePath = relativePath,
+                            DisplayPath = displayPath,
                             FullPath = file,
                             Size = fileInfo.Length,
                             LastWriteTimeUtc = fileInfo.LastWriteTimeUtc

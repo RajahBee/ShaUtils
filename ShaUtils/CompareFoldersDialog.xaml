@@ -1,7 +1,7 @@
 <Window x:Class="ShaUtils.CompareFoldersDialog"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Review Choices" Height="300" Width="600" MinHeight="250" MinWidth="400"
+        Title="Review Choices" SizeToContent="Height" Width="640" MinWidth="480"
         WindowStartupLocation="CenterOwner"
         ResizeMode="CanResize"
         ShowInTaskbar="False">
@@ -16,7 +16,7 @@
             <RowDefinition Height="Auto"/>
             <!-- 3: Comparison Type Selection -->
             <RowDefinition Height="Auto"/>
-            <!-- 4: SHA256 Options Panel -->
+            <!-- 4: SHA256 Options GroupBox -->
             <RowDefinition Height="*"/>
             <!-- 5: Spacer -->
             <RowDefinition Height="Auto"/>
@@ -34,32 +34,34 @@
         <!-- Comparison Type Dropdown -->
         <StackPanel Grid.Row="3" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,5">
             <TextBlock Text="Comparison type:" VerticalAlignment="Center" FontWeight="SemiBold" Margin="0,0,10,0"/>
-            <ComboBox x:Name="ComparisonTypeComboBox" Width="300" VerticalAlignment="Center" SelectionChanged="ComparisonTypeComboBox_SelectionChanged">
+            <ComboBox x:Name="ComparisonTypeComboBox" Width="320" VerticalAlignment="Center" SelectionChanged="ComparisonTypeComboBox_SelectionChanged">
                 <ComboBoxItem IsSelected="True">Names, Sizes, &amp; Dates (Very Fast)</ComboBoxItem>
                 <ComboBoxItem>CRC64 Checksums (Fast Content Check)</ComboBoxItem>
                 <ComboBoxItem>SHA256 Hashes (Thorough, Slower)</ComboBoxItem>
             </ComboBox>
         </StackPanel>
 
-        <!-- SHA256 Options Dropdown (Hidden by default, shown when SHA256 is selected) - Force rebuild -->
-        <StackPanel x:Name="Sha256OptionsPanel" Grid.Row="4" Orientation="Vertical" Visibility="Collapsed">
-            <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,5">
-                <TextBlock Text="SHA256 action:" VerticalAlignment="Center" FontWeight="SemiBold" Margin="0,0,23,0"/>
-                <ComboBox x:Name="Sha256ActionComboBox" Width="300" VerticalAlignment="Center" SelectionChanged="Sha256ActionComboBox_SelectionChanged">
-                    <ComboBoxItem IsSelected="True">compare hashes including existing .sha256 files</ComboBoxItem>
-                    <ComboBoxItem>compare hashes excluding existing .sha256 files</ComboBoxItem>
-                    <ComboBoxItem>use or create .sha256 files and compare</ComboBoxItem>
-                </ComboBox>
+        <!-- SHA256 Options GroupBox (Hidden by default, shown when SHA256 is selected) -->
+        <GroupBox x:Name="Sha256OptionsPanel" Grid.Row="4" Header=".sha256 file options" Margin="0,12,0,0" Padding="10,8" Visibility="Collapsed">
+            <StackPanel Orientation="Vertical">
+                <RadioButton x:Name="RbGenerateOverwriteHidden" GroupName="Sha256Options" IsChecked="True" Margin="0,3"
+                             Content="Generate &amp; overwrite .sha256 files (hidden) — hash all files on disk and compare"/>
+                <RadioButton x:Name="RbGenerateOverwriteVisible" GroupName="Sha256Options" Margin="0,3"
+                             Content="Generate &amp; overwrite .sha256 files (visible) — hash all files on disk and compare"/>
+                <RadioButton x:Name="RbIgnoreExisting" GroupName="Sha256Options" Margin="0,3"
+                             Content="Ignore existing .sha256 files — hash all files on disk without saving"/>
+                <RadioButton x:Name="RbDeleteExisting" GroupName="Sha256Options" Margin="0,3"
+                             Content="Delete existing .sha256 files in both folders — hash all files on disk and compare"/>
+                <RadioButton x:Name="RbCompareExistingOnly" GroupName="Sha256Options" Margin="0,3,0,1"
+                             Content="Compare using existing .sha256 files only (do not hash files on disk)"/>
+                <TextBlock Margin="20,0,0,3" FontSize="11.5" Foreground="#FF555555" TextWrapping="Wrap"
+                           Text="Requires complete .sha256 coverage in both folders (aborts if any file is missing a hash) and assumes existing .sha256 hashes are accurate."/>
             </StackPanel>
-            <StackPanel x:Name="Sha256FileOptionsRow" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,5" Visibility="Collapsed">
-                <TextBlock x:Name="Sha256FileOptionsLabel" Text=".sha256 file options:" VerticalAlignment="Center" FontWeight="SemiBold" Margin="0,0,10,0"/>
-                <ComboBox x:Name="Sha256FileOptionsComboBox" Width="300" VerticalAlignment="Center"/>
-            </StackPanel>
-        </StackPanel>
+        </GroupBox>
 
-        <!-- OK and Cancel Buttons -->
+        <!-- Start Comparison and Cancel Buttons -->
         <StackPanel Grid.Row="6" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,15,0,0">
-            <Button x:Name="CompareButton" Content="Compare" Width="100" Padding="5" IsDefault="True" Click="CompareButton_Click" Margin="0,0,10,0"/>
+            <Button x:Name="CompareButton" Content="Start Comparison" Width="125" Padding="5" IsDefault="True" Click="CompareButton_Click" Margin="0,0,10,0"/>
             <Button x:Name="CancelButton" Content="Cancel" Width="100" Padding="5" IsCancel="True" Click="CancelButton_Click"/>
         </StackPanel>
     </Grid>

@@ -2,6 +2,9 @@ using System.Windows;
 
 namespace ShaUtils
 {
+    /// <summary>
+    /// Specifies the comparison strategy used when comparing two folders.
+    /// </summary>
     public enum ComparisonType
     {
         NamesSizesAndDates = 0,
@@ -9,26 +12,34 @@ namespace ShaUtils
         Sha256 = 2
     }
 
+    /// <summary>
+    /// Specifies how existing and generated .sha256 files are handled during a SHA256 folder comparison.
+    /// </summary>
     public enum Sha256Action
     {
-        CompareIncludeSha = 0,
-        CompareExcludeSha = 1,
-        UseOrCreateSha = 2
+        GenerateOverwriteHidden = 0,
+        GenerateOverwriteVisible = 1,
+        IgnoreExisting = 2,
+        DeleteExisting = 3,
+        CompareExistingOnly = 4
     }
 
-    public enum Sha256FileOption
-    {
-        UseExisting = 0,
-        OverwriteHidden = 1,
-        OverwriteVisible = 2
-    }
-
+    /// <summary>
+    /// Dialog for reviewing the two selected folders and configuring comparison options.
+    /// </summary>
     public partial class CompareFoldersDialog : Window
     {
+        /// <summary>Gets the selected folder comparison type.</summary>
         public ComparisonType SelectedComparisonType { get; private set; } = ComparisonType.NamesSizesAndDates;
-        public Sha256Action SelectedSha256Action { get; private set; } = Sha256Action.CompareIncludeSha;
-        public Sha256FileOption SelectedSha256FileOption { get; private set; } = Sha256FileOption.UseExisting;
 
+        /// <summary>Gets the selected .sha256 file handling mode when <see cref="ComparisonType.Sha256"/> is chosen.</summary>
+        public Sha256Action SelectedSha256Action { get; private set; } = Sha256Action.GenerateOverwriteHidden;
+
+        /// <summary>
+        /// Initializes a new instance of the <see cref="CompareFoldersDialog"/> class.
+        /// </summary>
+        /// <param name="folderAPath">Path of the first folder to compare.</param>
+        /// <param name="folderBPath">Path of the second folder to compare.</param>
         public CompareFoldersDialog(string folderAPath, string folderBPath)
         {
             InitializeComponent();
@@ -42,43 +53,51 @@ namespace ShaUtils
             if (Sha256OptionsPanel == null) return;
 
             // Index 2 is SHA256 in the ComboBox items
-            if (ComparisonTypeComboBox.SelectedIndex == 2)
-            {
-                Sha256OptionsPanel.Visibility = Visibility.Visible;
-            }
-            else
-            {
-                Sha256OptionsPanel.Visibility = Visibility.Collapsed;
-            }
-        }
-
-        private void Sha256ActionComboBox_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
-        {
-            if (Sha256FileOptionsRow == null || Sha256FileOptionsComboBox == null) return;
-
-            if (Sha256ActionComboBox.SelectedIndex == 2) // use or create .sha256 files and compare
-            {
-                Sha256FileOptionsRow.Visibility = Visibility.Visible;
-                Sha256FileOptionsComboBox.Items.Clear();
-                Sha256FileOptionsComboBox.Items.Add("use existing .sha256 files for compare");
-                Sha256FileOptionsComboBox.Items.Add("create hidden .sha256 files, overwriting existing .sha256 files");
-                Sha256FileOptionsComboBox.Items.Add("create .sha256 files, overwriting existing .sha256 files");
-                Sha256FileOptionsComboBox.SelectedIndex = 0;
-            }
-            else
-            {
-                Sha256FileOptionsRow.Visibility = Visibility.Collapsed;
-            }
+            Sha256OptionsPanel.Visibility = ComparisonTypeComboBox.SelectedIndex == 2
+                ? Visibility.Visible
+                : Visibility.Collapsed;
         }
 
         private void CompareButton_Click(object sender, RoutedEventArgs e)
         {
             SelectedComparisonType = (ComparisonType)ComparisonTypeComboBox.SelectedIndex;
-            SelectedSha256Action = (Sha256Action)Sha256ActionComboBox.SelectedIndex;
 
-            if (SelectedSha256Action == Sha256Action.UseOrCreateSha)
+            if (SelectedComparisonType == ComparisonType.Sha256)
             {
-                SelectedSha256FileOption = (Sha256FileOption)Sha256FileOptionsComboBox.SelectedIndex;
+                if (RbGenerateOverwriteHidden.IsChecked == true)
+                {
+                    SelectedSha256Action = Sha256Action.GenerateOverwriteHidden;
+                }
+                else if (RbGenerateOverwriteVisible.IsChecked == true)
+                {
+                    SelectedSha256Action = Sha256Action.GenerateOverwriteVisible;
+                }
+                else if (RbIgnoreExisting.IsChecked == true)
+                {
+                    SelectedSha256Action = Sha256Action.IgnoreExisting;
+                }
+                else if (RbDeleteExisting.IsChecked == true)
+                {
+                    // Require explicit confirmation before proceeding with a destructive .sha256 cleanup across both folders.
+                    var confirm = MessageBox.Show(
+                        this,
+                        "This will permanently delete all existing .sha256 files found in both selected folders before running the comparison.\n\nAre you sure you want to continue?",
+                        "Confirm Delete Existing .sha256 Files",
+                        MessageBoxButton.OKCancel,
+                        MessageBoxImage.Warning,
+                        MessageBoxResult.Cancel);
+
+                    if (confirm != MessageBoxResult.OK)
+                    {
+                        return;
+                    }
+
+                    SelectedSha256Action = Sha256Action.DeleteExisting;
+                }
+                else if (RbCompareExistingOnly.IsChecked == true)
+                {
+                    SelectedSha256Action = Sha256Action.CompareExistingOnly;
+                }
             }
 
             DialogResult = true;
