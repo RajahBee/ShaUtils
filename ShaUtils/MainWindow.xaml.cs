@@ -254,11 +254,19 @@ namespace ShaUtils
         {
             ".tibx", ".mrimg", ".vhd", ".vhdx", ".vmdk", ".vdi"
         };
+        private bool _isInitializingThemeSelector;
+
         public MainWindow() : this([]) { }
 
         public MainWindow(IEnumerable<string> selectedPaths)
         {
             InitializeComponent();
+            ThemeManager.ApplyWindowTitleBarTheme(this);
+
+            // Sync the theme dropdown to the active theme without triggering a redundant save.
+            _isInitializingThemeSelector = true;
+            ThemeComboBox.SelectedIndex = (int)ThemeManager.CurrentTheme;
+            _isInitializingThemeSelector = false;
 
             // Set dynamic version title from compilation metadata
             var versionAttr = typeof(MainWindow).Assembly
@@ -451,6 +459,7 @@ namespace ShaUtils
                 CancelOperationButton.IsEnabled = false;
                 CancelOperationButton.Content = "Cancel Operation";
                 CancelOperationButton.ClearValue(BackgroundProperty);
+                CancelOperationButton.ClearValue(ForegroundProperty);
             }
             Application.Current.Dispatcher.Invoke(() => { }, DispatcherPriority.Render);
         }
@@ -866,11 +875,11 @@ namespace ShaUtils
                 string verifySummary = $"Verify operation complete. Total files verified: {_totalFilesProcessed}, Matches: {totalMatches}, Mismatches: {totalMismatches}, Missing from .sha256: {totalMissingFromSha}, Missing on disk: {totalMissingOnDisk}.";
                 if (verifySuccess)
                 {
-                    LogMessage(verifySummary, Brushes.DarkCyan, bold: true);
+                    LogMessage(verifySummary, "LogSuccessBrush", bold: true);
                 }
                 else
                 {
-                    LogMessage(verifySummary, Brushes.Red, bold: false);
+                    LogMessage(verifySummary, "LogErrorBrush", bold: false);
                 }
                 ReportErrors("Mismatched Hashes", mismatchDetails);
                 ReportErrors("Missing from .sha256", missingFromShaDetails);
@@ -947,7 +956,7 @@ namespace ShaUtils
             if (ExistingShaFileActionsComboBox.SelectedIndex <= 0) return;
             var selectedActionIndex = ExistingShaFileActionsComboBox.SelectedIndex;
             var actionText = ((ComboBoxItem)ExistingShaFileActionsComboBox.SelectedItem).Content.ToString() ?? "perform this action";
-            var result = MessageBox.Show($"Are you sure you want to {actionText.ToLower()} for all selected items?",
+            var result = ThemedMessageBox.Show($"Are you sure you want to {actionText.ToLower()} for all selected items?",
                                          "Confirm Action", MessageBoxButton.OKCancel, MessageBoxImage.Warning);
             if (result != MessageBoxResult.OK)
             {
@@ -1083,7 +1092,7 @@ namespace ShaUtils
                 if (checkedFiles.Count == 0)
                 {
                     LogMessage("No eligible files selected to count.");
-                    MessageBox.Show("No eligible files were selected.", "Count Entries", MessageBoxButton.OK, MessageBoxImage.Information);
+                    ThemedMessageBox.Show("No eligible files were selected.", "Count Entries", MessageBoxButton.OK, MessageBoxImage.Information);
                     return;
                 }
 
@@ -1124,7 +1133,7 @@ namespace ShaUtils
                                  $"Files with an entry: {filesWithEntry}\n" +
                                  $"Files without an entry: {filesWithoutEntry}\n\n" +
                                  "IMPORTANT: This operation did NOT verify the hash values. It only checked for the presence of an entry in the corresponding .sha256 file.";
-                MessageBox.Show(this, message, "Count .sha256 Entries Complete", MessageBoxButton.OK, MessageBoxImage.Information);
+                ThemedMessageBox.Show(this, message, "Count .sha256 Entries Complete", MessageBoxButton.OK, MessageBoxImage.Information);
             }
             finally
             {
@@ -1187,7 +1196,7 @@ namespace ShaUtils
 
             if (string.Equals(firstFolder, secondFolder, StringComparison.OrdinalIgnoreCase))
             {
-                MessageBox.Show("Please choose two different folders to compare.", "Invalid Comparison", MessageBoxButton.OK, MessageBoxImage.Warning);
+                ThemedMessageBox.Show("Please choose two different folders to compare.", "Invalid Comparison", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
 
@@ -1203,7 +1212,7 @@ namespace ShaUtils
 
                 if (type != ComparisonType.NamesSizesAndDates && type != ComparisonType.Crc64 && type != ComparisonType.Sha256)
                 {
-                    MessageBox.Show("This comparison type is not yet implemented.", "Compare Folders", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    ThemedMessageBox.Show("This comparison type is not yet implemented.", "Compare Folders", MessageBoxButton.OK, MessageBoxImage.Warning);
                     return;
                 }
 
@@ -1377,7 +1386,7 @@ namespace ShaUtils
                                                    $"Only in Folder B: {onlyInB.Count}";
                             Application.Current.Dispatcher.Invoke(() =>
                             {
-                                MessageBox.Show(this, summaryMessage, "Comparison Complete", MessageBoxButton.OK, MessageBoxImage.Information);
+                                ThemedMessageBox.Show(this, summaryMessage, "Comparison Complete", MessageBoxButton.OK, MessageBoxImage.Information);
                             });
                         }
                         else if (type == ComparisonType.Crc64)
@@ -1582,7 +1591,7 @@ namespace ShaUtils
                                                    $"Only in Folder B: {onlyInB.Count}";
                             Application.Current.Dispatcher.Invoke(() =>
                             {
-                                MessageBox.Show(this, summaryMessage, "CRC64 Comparison Complete", MessageBoxButton.OK, MessageBoxImage.Information);
+                                ThemedMessageBox.Show(this, summaryMessage, "CRC64 Comparison Complete", MessageBoxButton.OK, MessageBoxImage.Information);
                             });
                         }
                         else if (type == ComparisonType.Sha256)
@@ -1634,7 +1643,7 @@ namespace ShaUtils
                                             $"Missing hashes in Folder A: {auditA.MissingCount}\n" +
                                             $"Missing hashes in Folder B: {auditB.MissingCount}\n\n" +
                                             "Generate complete .sha256 files for both folders or choose an option that hashes files on disk.";
-                                        MessageBox.Show(this, abortMessage, "Incomplete .sha256 Coverage", MessageBoxButton.OK, MessageBoxImage.Error);
+                                        ThemedMessageBox.Show(this, abortMessage, "Incomplete .sha256 Coverage", MessageBoxButton.OK, MessageBoxImage.Error);
                                     });
                                     return;
                                 }
@@ -1897,7 +1906,7 @@ namespace ShaUtils
                             Application.Current.Dispatcher.Invoke(() =>
                             {
                                 MessageBoxImage summaryIcon = hasStaleShaEntries ? MessageBoxImage.Warning : MessageBoxImage.Information;
-                                MessageBox.Show(this, summaryMessage, "SHA256 Comparison Complete", MessageBoxButton.OK, summaryIcon);
+                                ThemedMessageBox.Show(this, summaryMessage, "SHA256 Comparison Complete", MessageBoxButton.OK, summaryIcon);
                             });
                         }
                     }, gracefulToken);
@@ -1990,7 +1999,8 @@ namespace ShaUtils
                 _cancellationState = CancellationState.GracefulCancelRequested;
                 _cancellationTokenSource?.Cancel();
                 CancelOperationButton.Content = "Cancel Again to Abort";
-                CancelOperationButton.Background = Brushes.Yellow;
+                CancelOperationButton.SetResourceReference(BackgroundProperty, "CancelActiveBrush");
+                CancelOperationButton.SetResourceReference(ForegroundProperty, "CancelActiveTextBrush");
                 LogMessage("Cancellation requested. Finishing active files...");
                 LogMessage("Press cancel again to abort all operations immediately.");
             }
@@ -2418,26 +2428,42 @@ namespace ShaUtils
             return item?.ToString() ?? string.Empty;
         }
 
-        private void LogMessage(string message, Brush? foreground = null, bool bold = false)
+        private void ThemeComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_isInitializingThemeSelector)
+            {
+                return;
+            }
+
+            if (ThemeComboBox.SelectedItem is ComboBoxItem item &&
+                item.Tag is string tag &&
+                Enum.TryParse<AppTheme>(tag, out var selectedTheme))
+            {
+                ThemeManager.ApplyTheme(selectedTheme);
+                ThemeManager.SaveTheme(selectedTheme);
+            }
+        }
+
+        private void LogMessage(string message, string? foregroundResourceKey = null, bool bold = false)
         {
             Dispatcher.Invoke(() =>
             {
                 bool isBold = bold;
-                if (foreground == null)
+                if (foregroundResourceKey == null)
                 {
                     if (message.StartsWith("access denied", StringComparison.OrdinalIgnoreCase))
                     {
-                        foreground = Brushes.Goldenrod;
+                        foregroundResourceKey = "LogWarningBrush";
                     }
                     else if (message.Contains("Successful comparison. No errors."))
                     {
-                        foreground = Brushes.DarkCyan;
+                        foregroundResourceKey = "LogSuccessBrush";
                         isBold = true;
                     }
                     else if (message.Contains("ERROR:") || message.Contains("Error:") ||
                              ((message.Contains("mismatch") || message.Contains("Mismatch")) && !message.Trim().EndsWith(": 0")))
                     {
-                        foreground = Brushes.Red;
+                        foregroundResourceKey = "LogErrorBrush";
                     }
                 }
 
@@ -2445,9 +2471,10 @@ namespace ShaUtils
                 {
                     Content = $"{DateTime.Now:HH:mm:ss}: {message}"
                 };
-                if (foreground != null)
+                if (foregroundResourceKey != null)
                 {
-                    item.Foreground = foreground;
+                    // Bind via DynamicResource so existing log entries re-color automatically on theme switch.
+                    item.SetResourceReference(Control.ForegroundProperty, foregroundResourceKey);
                 }
                 if (isBold)
                 {
@@ -2800,30 +2827,41 @@ namespace ShaUtils
                 LogMessage($"[Start Menu Diagnostics] Shortcut: {shortcutPath} (Exists: {shortcutExists})");
                 LogMessage($"[Start Menu Diagnostics] Installed Exe: {installedExe} (Exists: {exeExists})");
 
-                if (shortcutExists && exeExists)
-                {
-                    StartMenuIntegrationButton.Content = "Remove from Start Menu";
-                }
-                else
-                {
-                    StartMenuIntegrationButton.Content = "Add to Start Menu";
-                }
+                bool installed = shortcutExists && exeExists;
+                bool runningFromInstalled = IsRunningFromInstalledPath();
+
+                AddToStartMenuItem.IsEnabled = !installed;
+                UpdateStartMenuItem.IsEnabled = installed && !runningFromInstalled;
+                RemoveFromStartMenuItem.IsEnabled = installed;
+                StartMenuComboBox.SelectedIndex = 0;
             }
             catch (Exception ex)
             {
-                LogMessage($"[Start Menu Error] Error initializing button: {ex.Message}");
+                LogMessage($"[Start Menu Error] Error initializing menu: {ex.Message}");
             }
         }
 
-        private void StartMenuIntegrationButton_Click(object sender, RoutedEventArgs e)
+        private void StartMenuComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (IsInstalled())
+            if (StartMenuComboBox.SelectedIndex <= 0)
             {
-                UninstallStartMenuShortcut();
+                return;
             }
-            else
+
+            int actionIndex = StartMenuComboBox.SelectedIndex;
+            StartMenuComboBox.SelectedIndex = 0;
+
+            switch (actionIndex)
             {
-                InstallStartMenuShortcut();
+                case 1:
+                    InstallStartMenuShortcut();
+                    break;
+                case 2:
+                    UpdateStartMenuVersion();
+                    break;
+                case 3:
+                    UninstallStartMenuShortcut();
+                    break;
             }
         }
 
@@ -2877,8 +2915,8 @@ namespace ShaUtils
                     if (string.IsNullOrEmpty(currentExe))
                     {
                         string errMsg = "Could not determine current executable path.";
-                        MessageBox.Show(errMsg, "Error", MessageBoxButton.OK, MessageBoxImage.Error);
-                        LogMessage($"[Start Menu Error] {errMsg}", Brushes.Red, bold: false);
+                        ThemedMessageBox.Show(errMsg, "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                        LogMessage($"[Start Menu Error] {errMsg}", "LogErrorBrush", bold: false);
                         return;
                     }
 
@@ -2897,16 +2935,83 @@ namespace ShaUtils
                     // Create shortcut
                     CreateShortcut(installedExe, GetShortcutPath());
 
-                    MessageBox.Show("ShaUtils has been added to your Start Menu!", "Success", MessageBoxButton.OK, MessageBoxImage.Information);
-                    LogMessage("[Start Menu] Integration added successfully.", Brushes.DarkCyan, bold: true);
+                    ThemedMessageBox.Show("ShaUtils has been added to your Start Menu!", "Success", MessageBoxButton.OK, MessageBoxImage.Information);
+                    LogMessage("[Start Menu] Integration added successfully.", "LogSuccessBrush", bold: true);
                     InitializeStartMenuButton();
                 }
                 catch (Exception ex)
                 {
-                    MessageBox.Show($"Failed to add to Start Menu: {ex.Message}", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
-                    LogMessage($"[Start Menu Error] Failed to add: {ex.Message}", Brushes.Red, bold: false);
+                    ThemedMessageBox.Show($"Failed to add to Start Menu: {ex.Message}", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                    LogMessage($"[Start Menu Error] Failed to add: {ex.Message}", "LogErrorBrush", bold: false);
                 }
             }
+        }
+
+        private void UpdateStartMenuVersion()
+        {
+            var dialog = new StartMenuDialog { Owner = this };
+            dialog.ConfigureForUpdate();
+            if (dialog.ShowDialog() != true)
+            {
+                return;
+            }
+
+            try
+            {
+                string? currentExe = Environment.ProcessPath;
+                if (string.IsNullOrEmpty(currentExe))
+                {
+                    string errMsg = "Could not determine current executable path.";
+                    ThemedMessageBox.Show(errMsg, "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                    LogMessage($"[Start Menu Error] {errMsg}", "LogErrorBrush", bold: false);
+                    return;
+                }
+
+                string installedExe = GetInstalledExePath();
+                string installedDir = Path.GetDirectoryName(installedExe)!;
+
+                // 1. Optionally back up the previous Start Menu version to Downloads before overwriting.
+                if (dialog.MoveToDownloadsChecked && File.Exists(installedExe))
+                {
+                    string backupPath = SaveCopyToDownloads(installedExe);
+                    ThemedMessageBox.Show($"A copy of the previous Start Menu version has been saved to:\n{backupPath}", "Saved Copy", MessageBoxButton.OK, MessageBoxImage.Information);
+                }
+
+                // 2. Replace the installed executable and refresh the Start Menu shortcut.
+                if (!Directory.Exists(installedDir))
+                {
+                    Directory.CreateDirectory(installedDir);
+                }
+
+                File.Copy(currentExe, installedExe, overwrite: true);
+                CreateShortcut(installedExe, GetShortcutPath());
+
+                ThemedMessageBox.Show("Start Menu version has been updated!", "Success", MessageBoxButton.OK, MessageBoxImage.Information);
+                LogMessage("[Start Menu] Installed version updated successfully.", "LogSuccessBrush", bold: true);
+                InitializeStartMenuButton();
+            }
+            catch (Exception ex)
+            {
+                ThemedMessageBox.Show($"Failed to update Start Menu version: {ex.Message}", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                LogMessage($"[Start Menu Error] Failed to update: {ex.Message}", "LogErrorBrush", bold: false);
+            }
+        }
+
+        private static string SaveCopyToDownloads(string sourceExePath)
+        {
+            string downloadsDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+            string destPath = Path.Combine(downloadsDir, "ShaUtils.exe");
+
+            // Handle naming collisions cleanly so existing backups are never overwritten.
+            int counter = 1;
+            while (File.Exists(destPath))
+            {
+                destPath = Path.Combine(downloadsDir, $"ShaUtils ({counter}).exe");
+                counter++;
+            }
+
+            File.Copy(sourceExePath, destPath, overwrite: false);
+            return destPath;
         }
 
         private void UninstallStartMenuShortcut()
@@ -2925,23 +3030,12 @@ namespace ShaUtils
                         string? currentExe = Environment.ProcessPath;
                         if (string.IsNullOrEmpty(currentExe))
                         {
-                            MessageBox.Show("Could not determine current executable path.", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                            ThemedMessageBox.Show("Could not determine current executable path.", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
                             return;
                         }
 
-                        string downloadsDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
-                        string destPath = Path.Combine(downloadsDir, "ShaUtils.exe");
-                        
-                        // Handle naming collisions
-                        int counter = 1;
-                        while (File.Exists(destPath))
-                        {
-                            destPath = Path.Combine(downloadsDir, $"ShaUtils ({counter}).exe");
-                            counter++;
-                        }
-
-                        File.Copy(currentExe, destPath, overwrite: false);
-                        MessageBox.Show($"A copy of ShaUtils has been saved to:\n{destPath}", "Saved Copy", MessageBoxButton.OK, MessageBoxImage.Information);
+                        string destPath = SaveCopyToDownloads(currentExe);
+                        ThemedMessageBox.Show($"A copy of ShaUtils has been saved to:\n{destPath}", "Saved Copy", MessageBoxButton.OK, MessageBoxImage.Information);
                     }
 
                     // 2. Delete the Start Menu shortcut
@@ -2957,7 +3051,7 @@ namespace ShaUtils
 
                     if (runningFromInstalled)
                     {
-                        LogMessage("[Start Menu] Integration removed, shutting down for cleanup.", Brushes.DarkCyan, bold: true);
+                        LogMessage("[Start Menu] Integration removed, shutting down for cleanup.", "LogSuccessBrush", bold: true);
                         // Spawn a detached CMD process to delete this executable and its parent folder after exit.
                         string cmdArgs = $"/C timeout /T 1 & del /F /Q \"{installedExe}\" & rmdir \"{installedDir}\"";
                         
@@ -2986,15 +3080,15 @@ namespace ShaUtils
                             try { Directory.Delete(installedDir); } catch { }
                         }
 
-                        MessageBox.Show("ShaUtils has been removed from your Start Menu.", "Removed", MessageBoxButton.OK, MessageBoxImage.Information);
-                        LogMessage("[Start Menu] Integration removed successfully.", Brushes.DarkCyan, bold: true);
+                        ThemedMessageBox.Show("ShaUtils has been removed from your Start Menu.", "Removed", MessageBoxButton.OK, MessageBoxImage.Information);
+                        LogMessage("[Start Menu] Integration removed successfully.", "LogSuccessBrush", bold: true);
                         InitializeStartMenuButton();
                     }
                 }
                 catch (Exception ex)
                 {
-                    MessageBox.Show($"Failed to remove from Start Menu: {ex.Message}", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
-                    LogMessage($"[Start Menu Error] Failed to remove: {ex.Message}", Brushes.Red, bold: false);
+                    ThemedMessageBox.Show($"Failed to remove from Start Menu: {ex.Message}", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                    LogMessage($"[Start Menu Error] Failed to remove: {ex.Message}", "LogErrorBrush", bold: false);
                 }
             }
         }

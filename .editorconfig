@@ -3,3 +3,5 @@ root = true
 [*.cs]
 # Promote code-quality and style suggestions to warnings so they surface during build
 dotnet_diagnostic.CA1860.severity = warning
+dotnet_diagnostic.CA1869.severity = warning
+dotnet_diagnostic.SYSLIB1054.severity = warning

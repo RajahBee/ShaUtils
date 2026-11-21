@@ -7,6 +7,8 @@
         mc:Ignorable="d"
         Title="ShaUtils" Height="700" Width="900" MinHeight="450" MinWidth="600"
         WindowStartupLocation="CenterScreen"
+        Background="{DynamicResource WindowBackgroundBrush}"
+        Foreground="{DynamicResource PrimaryTextBrush}"
         Loaded="Window_Loaded">
     <Grid Margin="10">
         <Grid.RowDefinitions>
@@ -29,15 +31,28 @@
                 <ColumnDefinition Width="*"/>
                 <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
-            <!-- Spacer to balance/center the header text -->
-            <Border Grid.Column="0" Width="150" Visibility="Hidden"/>
+            <!-- Upper-left Theme Selector (150px wide to balance Start Menu button and keep title centered) -->
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Width="150" VerticalAlignment="Center">
+                <TextBlock Text="Theme:" VerticalAlignment="Center" Margin="0,0,6,0" FontWeight="SemiBold"/>
+                <ComboBox x:Name="ThemeComboBox" Width="96" VerticalAlignment="Center"
+                          SelectionChanged="ThemeComboBox_SelectionChanged">
+                    <ComboBoxItem Content="Light" Tag="Light"/>
+                    <ComboBoxItem Content="Medium" Tag="Medium"/>
+                    <ComboBoxItem Content="Dark" Tag="Dark"/>
+                </ComboBox>
+            </StackPanel>
             
             <TextBlock Grid.Column="1" Text="ShaUtils: .sha256 files made simple."
                        HorizontalAlignment="Center" FontSize="24"/>
             
-            <Button x:Name="StartMenuIntegrationButton" Grid.Column="2" 
-                    Content="Add to Start Menu" Padding="10,5" Width="150"
-                    Click="StartMenuIntegrationButton_Click" VerticalAlignment="Center"/>
+            <ComboBox x:Name="StartMenuComboBox" Grid.Column="2" Width="150"
+                      VerticalAlignment="Center"
+                      SelectionChanged="StartMenuComboBox_SelectionChanged">
+                <ComboBoxItem IsSelected="True">Start Menu...</ComboBoxItem>
+                <ComboBoxItem x:Name="AddToStartMenuItem">Add to Start Menu</ComboBoxItem>
+                <ComboBoxItem x:Name="UpdateStartMenuItem">Update Start Menu Version</ComboBoxItem>
+                <ComboBoxItem x:Name="RemoveFromStartMenuItem">Remove from Start Menu</ComboBoxItem>
+            </ComboBox>
         </Grid>
 
         <!-- Row 1: Folder Comparison Button Row -->
@@ -123,7 +138,7 @@
             <Grid>
                 <TreeView x:Name="SelectedItemsTreeView" Visibility="Visible">
                     <TreeView.ItemContainerStyle>
-                        <Style TargetType="{x:Type TreeViewItem}">
+                        <Style TargetType="{x:Type TreeViewItem}" BasedOn="{StaticResource {x:Type TreeViewItem}}">
                             <EventSetter Event="TreeViewItem.Expanded" Handler="TreeViewItem_Expanded"/>
                             <Setter Property="IsExpanded" Value="{Binding IsExpanded, Mode=TwoWay}"/>
                         </Style>
@@ -150,7 +165,7 @@
 
                     <TextBlock Grid.Row="1" Text="Currently Processing:" Margin="0,10,0,5" FontWeight="SemiBold"/>
 
-                    <ListBox x:Name="ActiveTasksItemsControl" Grid.Row="2" BorderThickness="1" BorderBrush="LightGray"
+                    <ListBox x:Name="ActiveTasksItemsControl" Grid.Row="2" BorderThickness="1" BorderBrush="{DynamicResource BorderBrushKey}"
                              HorizontalContentAlignment="Stretch" VerticalContentAlignment="Center">
                         <ListBox.ItemTemplate>
                             <DataTemplate DataType="{x:Type local:WorkerSlot}">
@@ -173,7 +188,7 @@
 
                                     <!-- Column 1: Status (Speed and ETA) -->
                                     <TextBlock Grid.Column="1" Text="{Binding StatusText}" Margin="10,0,0,0" 
-                                               FontStyle="Italic" Foreground="Gray" VerticalAlignment="Center"/>
+                                               FontStyle="Italic" Foreground="{DynamicResource SecondaryTextBrush}" VerticalAlignment="Center"/>
                                 </Grid>
                             </DataTemplate>
                         </ListBox.ItemTemplate>

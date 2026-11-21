@@ -1,0 +1,37 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- Dark Theme: Deep Forest & Sage Green Shades -->
+    <Color x:Key="WindowBackgroundColor">#15241B</Color>
+    <Color x:Key="PrimaryTextColor">#E2F0E6</Color>
+
+    <SolidColorBrush x:Key="WindowBackgroundBrush" Color="#15241B"/>
+    <SolidColorBrush x:Key="SurfaceBackgroundBrush" Color="#1C3024"/>
+    <SolidColorBrush x:Key="ControlBackgroundBrush" Color="#253F2F"/>
+    <SolidColorBrush x:Key="ControlHoverBrush" Color="#30523D"/>
+    <SolidColorBrush x:Key="ControlPressedBrush" Color="#3B634B"/>
+    <SolidColorBrush x:Key="ControlDisabledBackgroundBrush" Color="#1E2E24"/>
+    <SolidColorBrush x:Key="PopupBackgroundBrush" Color="#1C3024"/>
+    <SolidColorBrush x:Key="BorderBrushKey" Color="#477057"/>
+
+    <SolidColorBrush x:Key="PrimaryTextBrush" Color="#E2F0E6"/>
+    <SolidColorBrush x:Key="SecondaryTextBrush" Color="#A3C4AE"/>
+    <SolidColorBrush x:Key="DisabledTextBrush" Color="#607B69"/>
+
+    <SolidColorBrush x:Key="SelectionBackgroundBrush" Color="#3A7A54"/>
+    <SolidColorBrush x:Key="SelectionTextBrush" Color="#F2FAF4"/>
+    <SolidColorBrush x:Key="HoverItemBackgroundBrush" Color="#264030"/>
+
+    <SolidColorBrush x:Key="ProgressBarForegroundBrush" Color="#2D6644"/>
+    <SolidColorBrush x:Key="ProgressBarBackgroundBrush" Color="#182A1F"/>
+
+    <SolidColorBrush x:Key="ScrollBarTrackBrush" Color="#182B20"/>
+    <SolidColorBrush x:Key="ScrollBarThumbBrush" Color="#3B614A"/>
+    <SolidColorBrush x:Key="ScrollBarThumbHoverBrush" Color="#4D7D60"/>
+
+    <!-- Semantic Status & Action Brushes -->
+    <SolidColorBrush x:Key="LogErrorBrush" Color="#FF7B7B"/>
+    <SolidColorBrush x:Key="LogSuccessBrush" Color="#4DE0C8"/>
+    <SolidColorBrush x:Key="LogWarningBrush" Color="#F2C14E"/>
+    <SolidColorBrush x:Key="CancelActiveBrush" Color="#D4A62A"/>
+    <SolidColorBrush x:Key="CancelActiveTextBrush" Color="#15241B"/>
+</ResourceDictionary>

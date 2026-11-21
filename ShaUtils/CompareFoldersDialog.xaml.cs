@@ -43,6 +43,7 @@ namespace ShaUtils
         public CompareFoldersDialog(string folderAPath, string folderBPath)
         {
             InitializeComponent();
+            ThemeManager.ApplyWindowTitleBarTheme(this);
             FolderAPathTextBlock.Text = folderAPath;
             FolderBPathTextBlock.Text = folderBPath;
         }
@@ -79,7 +80,7 @@ namespace ShaUtils
                 else if (RbDeleteExisting.IsChecked == true)
                 {
                     // Require explicit confirmation before proceeding with a destructive .sha256 cleanup across both folders.
-                    var confirm = MessageBox.Show(
+                    var confirm = ThemedMessageBox.Show(
                         this,
                         "This will permanently delete all existing .sha256 files found in both selected folders before running the comparison.\n\nAre you sure you want to continue?",
                         "Confirm Delete Existing .sha256 Files",

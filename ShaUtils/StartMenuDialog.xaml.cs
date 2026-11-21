@@ -9,6 +9,7 @@ public partial class StartMenuDialog : Window
     public StartMenuDialog()
     {
         InitializeComponent();
+        ThemeManager.ApplyWindowTitleBarTheme(this);
     }
 
     public void ConfigureForInstall()
@@ -22,11 +23,24 @@ public partial class StartMenuDialog : Window
         ConfirmButton.Content = "Add";
     }
 
+    public void ConfigureForUpdate()
+    {
+        Title = "Update Start Menu Version?";
+        TitleTextBlock.Text = "Update Start Menu Version?";
+        MessageTextBlock.Text = "This will replace the Start Menu copy of ShaUtils with the currently running version and refresh the shortcut.";
+        DownloadsFolderCheckBox.Content = "Save a copy of the previous Start Menu version to your Downloads folder";
+        DownloadsFolderCheckBox.IsChecked = true;
+        DownloadsFolderCheckBox.Visibility = Visibility.Visible;
+        ConfirmButton.Content = "Update";
+    }
+
     public void ConfigureForUninstall()
     {
         Title = "Remove ShaUtils from Start Menu?";
         TitleTextBlock.Text = "Remove ShaUtils from Start Menu?";
         MessageTextBlock.Text = "This will remove the shortcut and delete this installed copy of the program.";
+        DownloadsFolderCheckBox.Content = "Move a copy of the program to your Downloads folder (so you don't lose it)";
+        DownloadsFolderCheckBox.IsChecked = true;
         DownloadsFolderCheckBox.Visibility = Visibility.Visible;
         ConfirmButton.Content = "Remove";
     }

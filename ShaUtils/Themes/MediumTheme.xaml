@@ -1,0 +1,37 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- Medium Theme: Rich Warm Sandstone Shades -->
+    <Color x:Key="WindowBackgroundColor">#C8A986</Color>
+    <Color x:Key="PrimaryTextColor">#1E150C</Color>
+
+    <SolidColorBrush x:Key="WindowBackgroundBrush" Color="#C8A986"/>
+    <SolidColorBrush x:Key="SurfaceBackgroundBrush" Color="#D6BC9C"/>
+    <SolidColorBrush x:Key="ControlBackgroundBrush" Color="#BA966F"/>
+    <SolidColorBrush x:Key="ControlHoverBrush" Color="#AD875E"/>
+    <SolidColorBrush x:Key="ControlPressedBrush" Color="#9E774E"/>
+    <SolidColorBrush x:Key="ControlDisabledBackgroundBrush" Color="#BFA68A"/>
+    <SolidColorBrush x:Key="PopupBackgroundBrush" Color="#D6BC9C"/>
+    <SolidColorBrush x:Key="BorderBrushKey" Color="#7D5E3C"/>
+
+    <SolidColorBrush x:Key="PrimaryTextBrush" Color="#1E150C"/>
+    <SolidColorBrush x:Key="SecondaryTextBrush" Color="#3F2E1E"/>
+    <SolidColorBrush x:Key="DisabledTextBrush" Color="#6E5A45"/>
+
+    <SolidColorBrush x:Key="SelectionBackgroundBrush" Color="#7A4E24"/>
+    <SolidColorBrush x:Key="SelectionTextBrush" Color="#FFF8EE"/>
+    <SolidColorBrush x:Key="HoverItemBackgroundBrush" Color="#C4A37E"/>
+
+    <SolidColorBrush x:Key="ProgressBarForegroundBrush" Color="#A67F55"/>
+    <SolidColorBrush x:Key="ProgressBarBackgroundBrush" Color="#C9AC8B"/>
+
+    <SolidColorBrush x:Key="ScrollBarTrackBrush" Color="#C7AB8A"/>
+    <SolidColorBrush x:Key="ScrollBarThumbBrush" Color="#91704C"/>
+    <SolidColorBrush x:Key="ScrollBarThumbHoverBrush" Color="#755737"/>
+
+    <!-- Semantic Status & Action Brushes -->
+    <SolidColorBrush x:Key="LogErrorBrush" Color="#8C0F0F"/>
+    <SolidColorBrush x:Key="LogSuccessBrush" Color="#004D4D"/>
+    <SolidColorBrush x:Key="LogWarningBrush" Color="#5C3B00"/>
+    <SolidColorBrush x:Key="CancelActiveBrush" Color="#F2C94C"/>
+    <SolidColorBrush x:Key="CancelActiveTextBrush" Color="#1E150C"/>
+</ResourceDictionary>
