@@ -1,0 +1,14 @@
+{
+  "files.watcherExclude": {
+    "**/bin/**": true,
+    "**/obj/**": true
+  },
+  "files.exclude": {
+    "**/bin/**": true,
+    "**/obj/**": true
+  },
+  "explorer.fileNesting.enabled": true,
+  "explorer.fileNesting.patterns": {
+    "*.xaml": "${capture}.xaml.cs, ${capture}.*.cs"
+  }
+}

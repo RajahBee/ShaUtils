@@ -3,6 +3,8 @@
 **/obj/
 **/Debug/
 **/Release/
+TestResults/
+publish/
 
 # Visual Studio cache and configuration
 .vs/
@@ -10,6 +12,10 @@
 *.suo
 *.userosscache
 *.sln.docstates
+
+# Local build state and logs
+*.log
+build_counter.txt
 
 # OS generated files
 Thumbs.db

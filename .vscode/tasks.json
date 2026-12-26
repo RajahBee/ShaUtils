@@ -9,26 +9,27 @@
         "build",
         "${workspaceFolder}/ShaUtils/ShaUtils.csproj",
         "/property:GenerateFullPaths=true",
-        "/consoleloggerparameters:NoSummary;ForceNoAlign"
+        "/consoleloggerparameters:NoSummary"
       ],
-      "problemMatcher": "$msCompile",
       "group": {
         "kind": "build",
         "isDefault": true
-      }
+      },
+      "problemMatcher": "$msCompile"
     },
     {
-      "label": "publish",
+      "label": "build (Release)",
       "command": "dotnet",
       "type": "process",
       "args": [
-        "publish",
+        "build",
         "${workspaceFolder}/ShaUtils/ShaUtils.csproj",
         "-c",
         "Release",
-        "-o",
-        "C:/Users/roger/source/repos/ShaUtils published executable/"
+        "/property:GenerateFullPaths=true",
+        "/consoleloggerparameters:NoSummary"
       ],
+      "group": "build",
       "problemMatcher": "$msCompile"
     },
     {
@@ -39,7 +40,70 @@
         "clean",
         "${workspaceFolder}/ShaUtils/ShaUtils.csproj"
       ],
-      "problemMatcher": []
+      "problemMatcher": "$msCompile"
+    },
+    {
+      "label": "clean (Release)",
+      "command": "dotnet",
+      "type": "process",
+      "args": [
+        "clean",
+        "${workspaceFolder}/ShaUtils/ShaUtils.csproj",
+        "-c",
+        "Release"
+      ],
+      "problemMatcher": "$msCompile"
+    },
+    {
+      "label": "publish",
+      "command": "powershell",
+      "type": "process",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}\\publish.ps1"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": "$msCompile"
+    },
+    {
+      "label": "publish & deploy",
+      "command": "powershell",
+      "type": "process",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}\\publish.ps1",
+        "-Deploy"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": "$msCompile"
+    },
+    {
+      "label": "publish, deploy & github",
+      "command": "powershell",
+      "type": "process",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}\\publish.ps1",
+        "-Deploy",
+        "-GitHub"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": "$msCompile"
     }
   ]
 }

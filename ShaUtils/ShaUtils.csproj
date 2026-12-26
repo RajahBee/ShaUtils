@@ -3,36 +3,80 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <UseWPF>true</UseWPF>
-    <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
 
+    <AssemblyName>ShaUtils</AssemblyName>
+    <RootNamespace>ShaUtils</RootNamespace>
+    <ApplicationIcon>Assets\ShaUtilsIcon.ico</ApplicationIcon>
+
+    <Product>ShaUtils</Product>
+    <Company>RajahBee</Company>
+    <Authors>RajahBee</Authors>
+    <AssemblyTitle>ShaUtils - SHA-256 and CRC64 File Hashing and Folder Comparison Utility</AssemblyTitle>
+    <Description>ShaUtils - SHA-256 and CRC64 file hashing and folder comparison utility for Windows.</Description>
+
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>true</SelfContained>
-    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <UseAppHost>true</UseAppHost>
-    <ApplicationIcon>Assets\ShaUtilsIcon.ico</ApplicationIcon>
+
+    <!-- Keep Release publish output strictly a single standalone ShaUtils.exe -->
+    <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+    <DebugSymbols Condition="'$(Configuration)' == 'Release'">false</DebugSymbols>
+    <PublishDocumentationFile>false</PublishDocumentationFile>
+    <CopyOutputSymbolsToPublishDirectory>false</CopyOutputSymbolsToPublishDirectory>
+
+    <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);1591</NoWarn>
+
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <AppVersion Condition="'$(AppVersion)' == ''">2.0.0</AppVersion>
+    <BuildCounterFile>$(MSBuildThisFileDirectory)..\build_counter.txt</BuildCounterFile>
   </PropertyGroup>
+
+  <Target Name="IncrementBuildCounter"
+          BeforeTargets="GetAssemblyVersion;GenerateAssemblyInfo;CoreCompile"
+          Condition="'$(DesignTimeBuild)' != 'true' and '$(_BuildCounterIncremented)' != 'true'">
+    <ReadLinesFromFile File="$(BuildCounterFile)" Condition="Exists('$(BuildCounterFile)')">
+      <Output TaskParameter="Lines" ItemName="_ExistingBuildNumber" />
+    </ReadLinesFromFile>
+
+    <PropertyGroup>
+      <_RawBuildNumber>@(_ExistingBuildNumber)</_RawBuildNumber>
+      <_RawBuildNumber Condition="'$(_RawBuildNumber)' == ''">0</_RawBuildNumber>
+      <BuildNumber>$([MSBuild]::Add($([System.Convert]::ToInt32($(_RawBuildNumber))), 1))</BuildNumber>
+      <FullNumericVersion>$(AppVersion).$(BuildNumber)</FullNumericVersion>
+      <_BuildCounterIncremented>true</_BuildCounterIncremented>
+
+      <AssemblyVersion>$(FullNumericVersion)</AssemblyVersion>
+      <FileVersion>$(FullNumericVersion)</FileVersion>
+      <Version>$(FullNumericVersion)</Version>
+      <InformationalVersion>$(FullNumericVersion)</InformationalVersion>
+      <AssemblyInformationalVersion>$(FullNumericVersion)</AssemblyInformationalVersion>
+      <CustomVersion>$(FullNumericVersion)</CustomVersion>
+    </PropertyGroup>
+
+    <WriteLinesToFile File="$(BuildCounterFile)" Lines="$(BuildNumber)" Overwrite="true" />
+
+    <ItemGroup>
+      <AssemblyMetadata Remove="CustomVersion" />
+      <AssemblyMetadata Include="CustomVersion" Value="$(FullNumericVersion)" />
+    </ItemGroup>
+  </Target>
+
+  <ItemGroup>
+    <AssemblyMetadata Include="BuildDate" Value="$([System.DateTime]::UtcNow.ToString(&quot;yyyy/MM/dd HH:mm&quot;))" />
+    <AssemblyMetadata Include="CustomVersion" Value="$(AppVersion).1" />
+  </ItemGroup>
 
   <ItemGroup>
     <Content Include="Assets\ShaUtilsIcon.ico" />
-  </ItemGroup>
-
-  <PropertyGroup>
-    <BuildYear>$([MSBuild]::Subtract($([System.DateTime]::Now.Year), 2025))</BuildYear>
-    <BuildDayOfYear>$([System.DateTime]::Now.DayOfYear)</BuildDayOfYear>
-    <BuildMinutes>$([System.Convert]::ToInt32($([System.DateTime]::Now.TimeOfDay.TotalMinutes)))</BuildMinutes>
-    <CustomVersion>$(BuildYear).$(BuildDayOfYear).$(BuildMinutes)</CustomVersion>
-  </PropertyGroup>
-
-  <ItemGroup>
-    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
-      <_Parameter1>CustomVersion</_Parameter1>
-      <_Parameter2>$(CustomVersion)</_Parameter2>
-    </AssemblyAttribute>
   </ItemGroup>
 
 </Project>
