@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -128,6 +129,8 @@ public class FileSystemItem : DependencyObject
     public FileSystemItem() { Children = []; }
 
     internal static bool _isUpdatingCheckState;
+    internal static event Action? CheckStateChanged;
+
     private static void OnIsCheckedChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         if (d is not FileSystemItem item)
@@ -146,7 +149,8 @@ public class FileSystemItem : DependencyObject
         }
 
         _isUpdatingCheckState = true;
-        Mouse.OverrideCursor = Cursors.Wait;
+        // Skip per-node wait cursor churn during programmatic tree expansion; outer operations manage their own steady wait cursor.
+        using IDisposable? waitCursor = MainWindow.IsProgrammaticallyUpdatingTree ? null : MainWindow.EnterWaitCursor();
         try
         {
             bool? newValue = (bool?)e.NewValue;
@@ -180,8 +184,12 @@ public class FileSystemItem : DependencyObject
         }
         finally
         {
-            Mouse.OverrideCursor = null;
             _isUpdatingCheckState = false;
+        }
+
+        if (!MainWindow.IsProgrammaticallyUpdatingTree)
+        {
+            CheckStateChanged?.Invoke();
         }
     }
 
@@ -228,6 +236,42 @@ public partial class MainWindow : Window
 {
     public static bool IsProgrammaticallyUpdatingTree { get; set; }
 
+    private static int _waitCursorDepth;
+
+    /// <summary>
+    /// Enters a reference-counted wait cursor scope on the UI thread so nested operations keep a steady
+    /// <see cref="Cursors.Wait"/> cursor until the outermost scope finishes.
+    /// </summary>
+    /// <returns>A disposable scope token that restores the previous cursor when the last scope exits.</returns>
+    internal static IDisposable EnterWaitCursor()
+    {
+        if (_waitCursorDepth++ == 0)
+        {
+            Mouse.OverrideCursor = Cursors.Wait;
+        }
+
+        return new WaitCursorScope();
+    }
+
+    private sealed class WaitCursorScope : IDisposable
+    {
+        private bool _disposed;
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            if (_waitCursorDepth > 0 && --_waitCursorDepth == 0)
+            {
+                Mouse.OverrideCursor = null;
+            }
+        }
+    }
+
     private readonly IEnumerable<string> _initialPaths;
     private readonly HashSet<string> _explicitlySelectedPaths;
     private bool _isInitialLoadComplete;
@@ -236,12 +280,49 @@ public partial class MainWindow : Window
     private CancellationTokenSource? _cancellationTokenSource;
     private CancellationTokenSource? _forceCancellationTokenSource;
     private enum CancellationState { NotCancelled, GracefulCancelRequested, ForcedCancelRequested }
+    private enum ActiveOperationKind { None, CreateUpdate, Verify, CompareFolders, CompareFoldersWithShaWrite, ExistingShaActions, Benchmark }
     private CancellationState _cancellationState = CancellationState.NotCancelled;
+    private ActiveOperationKind _activeOperation = ActiveOperationKind.None;
+    private ManualResetEventSlim? _pauseGate;
+    private int _activeWorkerCount;
+    private bool _saveProgressOnCancel = true;
+    private CreateRunTracker? _activeCreateTracker;
+    private int _compareProcessedCount;
     private readonly ObservableCollection<WorkerSlot> _workerSlots = [];
     private int _totalFilesProcessed;
     private string? _lastCompareFolder1;
     private string? _lastCompareFolder2;
+    private string? _lastSavedLogDirectory;
     private static readonly long LargeFileThreshold = 20 * 1024 * 1024; // 20 MB
+    private static readonly long UiProgressThrottleTicks = Stopwatch.Frequency / 20; // 50 ms (~20 updates/sec)
+
+    /// <summary>
+    /// Thread-safe throttle check that allows at most one UI update per <see cref="UiProgressThrottleTicks"/> window.
+    /// </summary>
+    /// <param name="lastTicks">Shared <see cref="Stopwatch"/> timestamp of the last emitted UI update.</param>
+    /// <returns><see langword="true"/> if this caller won the right to emit the next update; otherwise, <see langword="false"/>.</returns>
+    private static bool TryConsumeThrottleWindow(ref long lastTicks)
+    {
+        long now = Stopwatch.GetTimestamp();
+        long last = Interlocked.Read(ref lastTicks);
+        return now - last >= UiProgressThrottleTicks &&
+               Interlocked.CompareExchange(ref lastTicks, now, last) == last;
+    }
+
+    /// <summary>
+    /// Lightweight per-worker adapter that stamps <see cref="ProgressReport.SlotIndex"/> onto
+    /// forwarded reports without allocating a new <see cref="Progress{T}"/> instance for every file.
+    /// </summary>
+    /// <param name="slotIndex">Worker slot index to assign.</param>
+    /// <param name="inner">Underlying UI-thread progress sink.</param>
+    private sealed class SlotProgressForwarder(int slotIndex, IProgress<ProgressReport> inner) : IProgress<ProgressReport>
+    {
+        public void Report(ProgressReport value)
+        {
+            value.SlotIndex = slotIndex;
+            inner.Report(value);
+        }
+    }
 
     private static readonly HashSet<string> ExcludedFolderNames = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -259,6 +340,11 @@ public partial class MainWindow : Window
         ".tibx", ".mrimg", ".vhd", ".vhdx", ".vmdk", ".vdi"
     };
     private readonly bool _isInitializingThemeSelector;
+    private readonly string _baseTitle = "ShaUtils";
+    private CancellationTokenSource? _shaCountCts;
+    private int _shaCountGeneration;
+    private int? _lastExistingShaCount;
+    private static readonly long ShaCountUpdateIntervalTicks = Stopwatch.Frequency / 2; // 500 ms
 
     public MainWindow() : this([]) { }
 
@@ -272,14 +358,12 @@ public partial class MainWindow : Window
         ThemeComboBox.SelectedIndex = (int)ThemeManager.CurrentTheme;
         _isInitializingThemeSelector = false;
 
-        // Set dynamic version title from compilation metadata
+        // Capture the normal versioned title and indicate initialization until async drive/tree loading finishes.
         var versionAttr = typeof(MainWindow).Assembly
             .GetCustomAttributes<AssemblyMetadataAttribute>()
             .FirstOrDefault(a => a.Key == "CustomVersion");
-        if (versionAttr != null)
-        {
-            Title = $"ShaUtils Ver. {versionAttr.Value}";
-        }
+        _baseTitle = versionAttr != null ? $"ShaUtils Ver. {versionAttr.Value}" : "ShaUtils";
+        Title = $"{_baseTitle}: Initializing...";
 
         _initialPaths = selectedPaths;
         _explicitlySelectedPaths = new HashSet<string>(selectedPaths.Select(p => p.Trim('"').TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)), StringComparer.OrdinalIgnoreCase);
@@ -288,38 +372,65 @@ public partial class MainWindow : Window
         ExistingShaFileActionsComboBox.SelectedIndex = 0;
     }
 
-    private void Window_Loaded(object sender, RoutedEventArgs e)
+    private async void Window_Loaded(object sender, RoutedEventArgs e)
     {
-        InitializeStartMenuButton();
-        AutoSelectDescendants = AutoSelectDescendantsCheckBox.IsChecked ?? true;
-        AutoSelectDescendantsCheckBox.Checked += AutoSelectDescendantsCheckBox_Checked;
-        AutoSelectDescendantsCheckBox.Unchecked += AutoSelectDescendantsCheckBox_Unchecked;
-
-        InitializeThreadCountComboBox();
-
-        var drives = DriveInfo.GetDrives().OrderBy(d => d.Name, StringComparer.OrdinalIgnoreCase).ToList();
-        var driveItems = drives.Select(d => new DriveComboBoxItem(d)).ToList();
-        DriveSelectComboBox.ItemsSource = driveItems;
-        DriveSelectComboBox.DisplayMemberPath = nameof(DriveComboBoxItem.DisplayName);
-        DriveSelectComboBox.SelectionChanged += DriveSelectComboBox_SelectionChanged;
-
-        if (_initialPaths.Any())
+        try
         {
-            string initialDrive = Path.GetPathRoot(_initialPaths.First()) ?? string.Empty;
-            var driveToSelect = driveItems.FirstOrDefault(d => d.Drive.Name.Equals(initialDrive, StringComparison.OrdinalIgnoreCase));
-            if (driveToSelect != null)
+            InitializeStartMenuButton();
+            FileSystemItem.CheckStateChanged += OnTreeCheckStateChanged;
+            AutoSelectDescendants = AutoSelectDescendantsCheckBox.IsChecked ?? true;
+            AutoSelectDescendantsCheckBox.Checked += AutoSelectDescendantsCheckBox_Checked;
+            AutoSelectDescendantsCheckBox.Unchecked += AutoSelectDescendantsCheckBox_Unchecked;
+
+            InitializeThreadCountComboBox();
+
+            // Yield once before probing drives so WPF paints the full window interior immediately instead of showing a blank frame.
+            DriveSelectComboBox.IsEnabled = false;
+            BenchmarkButton.IsEnabled = false;
+            LogMessage("Initializing drives...");
+            await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.Render);
+
+            // Probe DriveInfo.IsReady and VolumeLabel off the UI thread (slow network/optical/sleeping USB drives cannot freeze startup).
+            var driveItems = await Task.Run(() =>
+                DriveInfo.GetDrives()
+                    .OrderBy(d => d.Name, StringComparer.OrdinalIgnoreCase)
+                    .Select(d => new DriveComboBoxItem(d))
+                    .ToList());
+
+            DriveSelectComboBox.ItemsSource = driveItems;
+            DriveSelectComboBox.DisplayMemberPath = nameof(DriveComboBoxItem.DisplayName);
+
+            DriveComboBoxItem? initialItem = null;
+            if (_initialPaths.Any())
             {
-                DriveSelectComboBox.SelectedItem = driveToSelect;
+                string initialDrive = Path.GetPathRoot(_initialPaths.First()) ?? string.Empty;
+                initialItem = driveItems.FirstOrDefault(d => d.Drive.Name.Equals(initialDrive, StringComparison.OrdinalIgnoreCase));
             }
-            else if (drives.Count != 0)
+            initialItem ??= driveItems.FirstOrDefault();
+
+            if (initialItem != null)
             {
-                DriveSelectComboBox.SelectedIndex = 0;
+                DriveSelectComboBox.SelectedItem = initialItem;
+            }
+
+            // Attach SelectionChanged only after setting the initial item so we await the first drive load cleanly in order.
+            DriveSelectComboBox.SelectionChanged += DriveSelectComboBox_SelectionChanged;
+            DriveSelectComboBox.IsEnabled = true;
+
+            if (initialItem != null)
+            {
+                await LoadSelectedDriveAsync(initialItem.Drive);
             }
         }
-        else if (drives.Count != 0)
+        finally
         {
-            DriveSelectComboBox.SelectedIndex = 0;
+            DriveSelectComboBox.IsEnabled = true;
+            await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.Render);
+            Title = _baseTitle;
         }
+
+        // Check for a newer running build compared to the Start Menu copy only after the main window is fully drawn.
+        await CheckForNewerStartMenuUpdateAsync();
     }
 
     private sealed class DriveComboBoxItem
@@ -352,19 +463,271 @@ public partial class MainWindow : Window
     {
         if (DriveSelectComboBox.SelectedItem is DriveComboBoxItem selected)
         {
-            var selectedDrive = selected.Drive;
-            LogThreadGuidance(selectedDrive);
+            await LoadSelectedDriveAsync(selected.Drive);
+        }
+    }
 
-            if (!selectedDrive.IsReady)
+    /// <summary>
+    /// Unsubscribes static tree notifications and cancels any active background <c>.sha256</c> count scan on close.
+    /// </summary>
+    /// <param name="e">Window close event data.</param>
+    protected override void OnClosed(EventArgs e)
+    {
+        FileSystemItem.CheckStateChanged -= OnTreeCheckStateChanged;
+        CancelExistingShaCountScan();
+        base.OnClosed(e);
+    }
+
+    private void OnTreeCheckStateChanged()
+    {
+        if (_activeOperation == ActiveOperationKind.None)
+        {
+            ScheduleExistingShaCountRefresh();
+        }
+    }
+
+    private void CancelExistingShaCountScan()
+    {
+        _shaCountGeneration++;
+        _shaCountCts?.Cancel();
+        _shaCountCts?.Dispose();
+        _shaCountCts = null;
+    }
+
+    /// <summary>
+    /// Collects checked folders and individual files currently loaded in the TreeView without
+    /// triggering lazy expansion.
+    /// </summary>
+    /// <returns>A tuple of directories to scan recursively and individual file parent directories to check.</returns>
+    private (List<string> RecursiveDirs, List<string> SingleDirs) CollectCheckedCountTargets()
+    {
+        List<string> recursiveDirs = [];
+        List<string> singleDirs = [];
+        if (SelectedItemsTreeView.ItemsSource is not ObservableCollection<FileSystemItem> roots)
+        {
+            return (recursiveDirs, singleDirs);
+        }
+
+        Stack<FileSystemItem> stack = new(roots);
+        while (stack.Count > 0)
+        {
+            FileSystemItem item = stack.Pop();
+            if (item.IsDirectory)
             {
-                LogMessage($"Drive '{selectedDrive.Name}' is not ready or not accessible.");
-                SelectedItemsTreeView.ItemsSource = null;
-                return;
+                if (item.IsChecked == true)
+                {
+                    recursiveDirs.Add(item.FullPath);
+                }
+                else if (item.IsChecked == null && !item.HasDummyChild)
+                {
+                    foreach (FileSystemItem child in item.Children)
+                    {
+                        stack.Push(child);
+                    }
+                }
+            }
+            else if (item.IsChecked == true)
+            {
+                string? parentDir = Path.GetDirectoryName(item.FullPath);
+                if (!string.IsNullOrEmpty(parentDir))
+                {
+                    singleDirs.Add(parentDir);
+                }
+            }
+        }
+
+        return (recursiveDirs, singleDirs);
+    }
+
+    /// <summary>
+    /// Schedules a debounced, lazy background scan counting existing ShaUtils <c>.sha256</c> files
+    /// in the current selection and updates <see cref="ExistingShaActionsHeaderItem"/> at most every 500 ms.
+    /// </summary>
+    private async void ScheduleExistingShaCountRefresh()
+    {
+        CancelExistingShaCountScan();
+        int generation = _shaCountGeneration;
+        _lastExistingShaCount = null;
+
+        var (recursiveDirs, singleDirs) = CollectCheckedCountTargets();
+        if (recursiveDirs.Count == 0 && singleDirs.Count == 0)
+        {
+            ExistingShaActionsHeaderItem.Content = "Existing .sha256 actions (none selected):";
+            return;
+        }
+
+        ExistingShaActionsHeaderItem.Content = "Existing .sha256 actions (counting...):";
+        var cts = new CancellationTokenSource();
+        _shaCountCts = cts;
+        CancellationToken token = cts.Token;
+
+        IProgress<int> progress = new Progress<int>(count =>
+        {
+            if (generation == _shaCountGeneration)
+            {
+                ExistingShaActionsHeaderItem.Content = $"Existing .sha256 actions (counting: {count:N0}...):";
+            }
+        });
+
+        try
+        {
+            // Short debounce avoids kicking off unnecessary disk walks while clicking multiple checkboxes rapidly.
+            await Task.Delay(250, token);
+
+            int finalCount = await Task.Run(() => CountExistingSha256Files(recursiveDirs, singleDirs, progress, token), token);
+            if (generation == _shaCountGeneration)
+            {
+                _lastExistingShaCount = finalCount;
+                ExistingShaActionsHeaderItem.Content = finalCount == 0
+                    ? "Existing .sha256 actions (none found):"
+                    : $"Existing .sha256 actions ({finalCount:N0} found):";
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Superseded by a newer selection change, drive switch, or started operation.
+        }
+        catch
+        {
+            if (generation == _shaCountGeneration)
+            {
+                ExistingShaActionsHeaderItem.Content = "Existing .sha256 actions:";
+            }
+        }
+    }
+
+    private static int CountExistingSha256Files(
+        List<string> recursiveDirs,
+        List<string> singleDirs,
+        IProgress<int> progress,
+        CancellationToken token)
+    {
+        var visitedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int shaCount = 0;
+        long lastReportTicks = Stopwatch.GetTimestamp();
+
+        void CheckDirectory(string dirPath)
+        {
+            string shaFileName = Path.GetPathRoot(dirPath) == dirPath
+                ? ".sha256"
+                : Path.GetFileName(dirPath) + ".sha256";
+            try
+            {
+                if (File.Exists(Path.Combine(dirPath, shaFileName)))
+                {
+                    shaCount++;
+                }
+            }
+            catch
+            {
+                // Ignore inaccessible paths.
             }
 
-            SelectedItemsTreeView.ItemsSource = null;
-            await RefreshTreeView(selectedDrive.Name);
+            long now = Stopwatch.GetTimestamp();
+            if (now - lastReportTicks >= ShaCountUpdateIntervalTicks)
+            {
+                lastReportTicks = now;
+                progress.Report(shaCount);
+            }
         }
+
+        // 1. Check parent folders of individually checked files.
+        foreach (string dir in singleDirs)
+        {
+            token.ThrowIfCancellationRequested();
+            if (visitedDirs.Add(dir))
+            {
+                CheckDirectory(dir);
+            }
+        }
+
+        // 2. Recursively walk checked folders while respecting exclusions and reparse points.
+        var queue = new Queue<string>();
+        foreach (string dir in recursiveDirs)
+        {
+            if (visitedDirs.Add(dir))
+            {
+                queue.Enqueue(dir);
+            }
+        }
+
+        while (queue.Count > 0)
+        {
+            token.ThrowIfCancellationRequested();
+            string currentDir = queue.Dequeue();
+            CheckDirectory(currentDir);
+
+            try
+            {
+                foreach (string subDir in Directory.EnumerateDirectories(currentDir))
+                {
+                    token.ThrowIfCancellationRequested();
+                    string dirName = Path.GetFileName(subDir);
+                    if (ExcludedFolderNames.Contains(dirName) || !visitedDirs.Add(subDir))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        if ((File.GetAttributes(subDir) & FileAttributes.ReparsePoint) != 0)
+                        {
+                            continue;
+                        }
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+
+                    queue.Enqueue(subDir);
+                }
+            }
+            catch
+            {
+                // Skip unreadable folders without aborting the count.
+            }
+        }
+
+        return shaCount;
+    }
+
+    /// <summary>
+    /// Probes readiness, storage metadata, and saved benchmark settings off the UI thread for
+    /// <paramref name="selectedDrive"/>, updates the thread dropdown, and populates the directory tree.
+    /// </summary>
+    /// <param name="selectedDrive">The drive selected in <see cref="DriveSelectComboBox"/>.</param>
+    private async Task LoadSelectedDriveAsync(DriveInfo selectedDrive)
+    {
+        CancelExistingShaCountScan();
+        _lastExistingShaCount = null;
+        ExistingShaActionsHeaderItem.Content = "Existing .sha256 actions (none selected):";
+
+        bool isReady = await Task.Run(() =>
+        {
+            try
+            {
+                return selectedDrive.IsReady;
+            }
+            catch
+            {
+                return false;
+            }
+        });
+
+        if (!isReady)
+        {
+            BenchmarkButton.IsEnabled = false;
+            LogMessage($"Drive '{selectedDrive.Name}' is not ready or not accessible.");
+            SelectedItemsTreeView.ItemsSource = null;
+            return;
+        }
+
+        BenchmarkButton.IsEnabled = true;
+        await ApplyDriveThreadProfileAsync(selectedDrive);
+
+        SelectedItemsTreeView.ItemsSource = null;
+        await RefreshTreeView(selectedDrive.Name);
     }
 
     private static int GetSystemMaxThreads()
@@ -392,15 +755,195 @@ public partial class MainWindow : Window
         };
     }
 
-    private void LogThreadGuidance(DriveInfo selectedDrive)
+    /// <summary>
+    /// Detects the selected drive's storage media type via Windows storage metadata off the UI thread
+    /// and sets <see cref="ThreadCountComboBox"/> to either the previously saved benchmark result or the
+    /// OS-informed default thread count.
+    /// </summary>
+    /// <param name="selectedDrive">The ready drive currently selected by the user.</param>
+    private async Task ApplyDriveThreadProfileAsync(DriveInfo selectedDrive)
     {
         int systemMax = GetSystemMaxThreads();
-        int nvmeSuggested = systemMax;
-        int sataSsdSuggested = Math.Min(6, systemMax);
-        int hddSuggested = 1;
+        var (storageInfo, saved) = await Task.Run(() =>
+        {
+            DriveStorageInfo info = DriveBenchmark.DetectDriveStorage(selectedDrive, systemMax);
+            DriveBenchmark.TryGetSavedBenchmark(selectedDrive.Name, out SavedDriveBenchmark? savedRecord);
+            return (info, savedRecord);
+        });
 
-        string message = $"{selectedDrive.DriveType} detected. Suggested maximum threads: NVMe={nvmeSuggested}, SATA SSD={sataSsdSuggested}, HDD={hddSuggested}. System max={systemMax}.";
-        LogMessageBold(message);
+        string driveLabel = selectedDrive.Name.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        if (saved != null)
+        {
+            int restoredThreads = Math.Clamp(saved.RecommendedThreads, 1, systemMax);
+            ThreadCountComboBox.SelectedItem = restoredThreads;
+            double savedMbPerSec = saved.PeakBytesPerSecond / (1024.0 * 1024.0);
+            LogMessageBold($"{driveLabel} [{storageInfo.Description}] — restored benchmarked thread count: {restoredThreads} ({savedMbPerSec:F1} MB/s).");
+            return;
+        }
+
+        ThreadCountComboBox.SelectedItem = storageInfo.SuggestedThreads;
+        string threadWord = storageInfo.SuggestedThreads == 1 ? "thread" : "threads";
+        LogMessageBold($"{driveLabel} [{storageInfo.Description}] detected. Default set to {storageInfo.SuggestedThreads} {threadWord} (system max={systemMax}). Click Benchmark to measure optimal concurrency.");
+    }
+
+    /// <summary>
+    /// Runs a read-only, cache-bypassing multi-file SHA-256 thread-scaling benchmark for the selected drive,
+    /// streaming per-step speeds to the status log and saving the optimal thread count for future sessions.
+    /// </summary>
+    private async void BenchmarkButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (DriveSelectComboBox.SelectedItem is not DriveComboBoxItem selected || !selected.Drive.IsReady)
+        {
+            LogMessage("Please select a ready drive before running the benchmark.");
+            return;
+        }
+
+        DriveInfo selectedDrive = selected.Drive;
+        int systemMax = GetSystemMaxThreads();
+        int previousThreadCount = GetSelectedThreadCountClamped();
+        DriveStorageInfo storageInfo = DriveBenchmark.DetectDriveStorage(selectedDrive, systemMax);
+        List<string> preferredRoots = CollectCheckedLoadedDirectories(selectedDrive.Name);
+
+        _activeOperation = ActiveOperationKind.Benchmark;
+        _cancellationTokenSource = new CancellationTokenSource();
+        CancellationToken token = _cancellationTokenSource.Token;
+        SetUiForBenchmarkState(true);
+
+        string driveLabel = selectedDrive.Name.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var stopwatch = Stopwatch.StartNew();
+        IProgress<string> progress = new Progress<string>(msg => LogMessage(msg));
+
+        try
+        {
+            LogMessageBold($"Starting read-only benchmark on {driveLabel} [{storageInfo.Description}] (max {systemMax} threads)...");
+            DriveBenchmarkResult? result = await DriveBenchmark.RunBenchmarkAsync(
+                selectedDrive.Name,
+                systemMax,
+                preferredRoots,
+                ExcludedFolderNames,
+                ExcludedFileNames,
+                progress,
+                token);
+
+            if (result == null)
+            {
+                LogMessage($"Benchmark skipped for {driveLabel}: no readable non-empty files were found on the drive.");
+                return;
+            }
+
+            DriveBenchmark.SaveBenchmarkResult(selectedDrive.Name, storageInfo, result);
+            ThreadCountComboBox.SelectedItem = result.RecommendedThreads;
+
+            double peakMbPerSec = result.PeakBytesPerSecond / (1024.0 * 1024.0);
+            string cacheNote = result.UsedCacheBypass ? "uncached" : "buffered fallback";
+            string threadWord = result.RecommendedThreads == 1 ? "thread" : "threads";
+            LogMessage(
+                $"Benchmark complete for {driveLabel}: Optimal = {result.RecommendedThreads} {threadWord} ({peakMbPerSec:F1} MB/s peak, {cacheNote}, {result.StopReason}). Saved for this volume.",
+                "LogSuccessBrush",
+                bold: true);
+        }
+        catch (OperationCanceledException)
+        {
+            ThreadCountComboBox.SelectedItem = previousThreadCount;
+            LogMessage($"Benchmark canceled by the user. Restored previous thread count ({previousThreadCount}).");
+        }
+        catch (Exception ex)
+        {
+            ThreadCountComboBox.SelectedItem = previousThreadCount;
+            LogMessage($"Error during benchmark on {driveLabel}: {ex.Message}");
+        }
+        finally
+        {
+            stopwatch.Stop();
+            LogMessage($"Benchmark elapsed time: {FormatElapsed(stopwatch.Elapsed)}");
+            _activeOperation = ActiveOperationKind.None;
+            SetUiForBenchmarkState(false);
+            _cancellationTokenSource?.Dispose();
+            _cancellationTokenSource = null;
+        }
+    }
+
+    /// <summary>
+    /// Collects checked directory paths currently loaded in the TreeView on <paramref name="driveRoot"/>
+    /// without triggering lazy directory expansion.
+    /// </summary>
+    /// <param name="driveRoot">Target drive root used to filter returned paths.</param>
+    /// <returns>List of checked directory paths to prefer during benchmark file sampling.</returns>
+    private List<string> CollectCheckedLoadedDirectories(string driveRoot)
+    {
+        List<string> results = [];
+        if (SelectedItemsTreeView.ItemsSource is not ObservableCollection<FileSystemItem> roots)
+        {
+            return results;
+        }
+
+        Stack<FileSystemItem> stack = new(roots);
+        while (stack.Count > 0)
+        {
+            FileSystemItem item = stack.Pop();
+            if (!item.IsDirectory)
+            {
+                continue;
+            }
+
+            if (item.IsChecked == true &&
+                item.FullPath.StartsWith(driveRoot, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(item.FullPath, driveRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                results.Add(item.FullPath);
+            }
+
+            // Never trigger lazy disk loading just to gather benchmark hints.
+            if (!item.HasDummyChild && (item.IsChecked == true || item.IsChecked == null))
+            {
+                foreach (FileSystemItem child in item.Children)
+                {
+                    if (child.IsDirectory)
+                    {
+                        stack.Push(child);
+                    }
+                }
+            }
+        }
+
+        return results;
+    }
+
+    /// <summary>
+    /// Toggles UI controls for an in-progress benchmark while keeping the TreeView visible
+    /// so the user can monitor live per-step results in the status log.
+    /// </summary>
+    /// <param name="isRunning"><see langword="true"/> when a benchmark starts; <see langword="false"/> when it completes or is canceled.</param>
+    private void SetUiForBenchmarkState(bool isRunning)
+    {
+        if (isRunning)
+        {
+            CancelExistingShaCountScan();
+        }
+
+        bool enableControls = !isRunning;
+        DriveSelectComboBox.IsEnabled = enableControls;
+        ThreadCountComboBox.IsEnabled = enableControls;
+        BenchmarkButton.IsEnabled = enableControls;
+        BenchmarkButton.Content = isRunning ? "Benchmarking..." : "Benchmark";
+        CreateButton.IsEnabled = enableControls;
+        SkipExistingShaEntriesCheckBox.IsEnabled = enableControls;
+        VerifyButton.IsEnabled = enableControls;
+        CompareFoldersButton.IsEnabled = enableControls;
+        CountEntriesButton.IsEnabled = enableControls;
+        NewFileActionComboBox.IsEnabled = enableControls;
+        ExistingShaFileActionsComboBox.IsEnabled = enableControls;
+
+        CancelOperationButton.IsEnabled = isRunning;
+        if (!isRunning)
+        {
+            CancelOperationButton.Content = "Cancel Operation";
+            CancelOperationButton.ClearValue(BackgroundProperty);
+            CancelOperationButton.ClearValue(ForegroundProperty);
+        }
+
+        Application.Current.Dispatcher.Invoke(() => { }, DispatcherPriority.Render);
     }
 
     private void LogMessageBold(string message)
@@ -421,7 +964,10 @@ public partial class MainWindow : Window
     {
         if (isRunning)
         {
+            CancelExistingShaCountScan();
             DriveSelectComboBox.IsEnabled = false;
+            ThreadCountComboBox.IsEnabled = false;
+            BenchmarkButton.IsEnabled = false;
             _totalFilesProcessed = 0;
             _workerSlots.Clear();
             for (int i = 0; i < workerCount; i++)
@@ -433,6 +979,7 @@ public partial class MainWindow : Window
             SelectedItemsTreeView.Visibility = Visibility.Collapsed;
             ProgressViewGrid.Visibility = Visibility.Visible;
             CreateButton.IsEnabled = false;
+            SkipExistingShaEntriesCheckBox.IsEnabled = false;
             VerifyButton.IsEnabled = false;
             CompareFoldersButton.IsEnabled = false;
             CountEntriesButton.IsEnabled = false;
@@ -443,9 +990,12 @@ public partial class MainWindow : Window
         else
         {
             DriveSelectComboBox.IsEnabled = true;
+            ThreadCountComboBox.IsEnabled = true;
+            BenchmarkButton.IsEnabled = DriveSelectComboBox.SelectedItem is DriveComboBoxItem item && item.Drive.IsReady;
             ProgressViewGrid.Visibility = Visibility.Collapsed;
             SelectedItemsTreeView.Visibility = Visibility.Visible;
             CreateButton.IsEnabled = true;
+            SkipExistingShaEntriesCheckBox.IsEnabled = true;
             VerifyButton.IsEnabled = true;
             CompareFoldersButton.IsEnabled = true;
             CountEntriesButton.IsEnabled = true;
@@ -461,14 +1011,21 @@ public partial class MainWindow : Window
 
     private async void CreateButton_Click(object sender, RoutedEventArgs e)
     {
+        _activeOperation = ActiveOperationKind.CreateUpdate;
         _cancellationState = CancellationState.NotCancelled;
+        _saveProgressOnCancel = true;
+        _activeWorkerCount = 0;
+        _pauseGate = new ManualResetEventSlim(true);
         _cancellationTokenSource = new CancellationTokenSource();
         _forceCancellationTokenSource = new CancellationTokenSource();
         var gracefulToken = _cancellationTokenSource.Token;
         var forceToken = _forceCancellationTokenSource.Token;
         var stopwatch = new Stopwatch();
-        var hashingResults = new ConcurrentDictionary<string, string>();
+        var hashingStopwatch = new Stopwatch();
+        long totalBytesHashed = 0;
         var hashingErrorDetails = new ConcurrentBag<string>();
+        bool makeHidden = NewFileActionComboBox.SelectedIndex == 0;
+        bool skipExistingEntries = SkipExistingShaEntriesCheckBox.IsChecked ?? false;
         IProgress<ProgressReport> progress = new Progress<ProgressReport>(report =>
         {
             switch (report.Type)
@@ -510,123 +1067,198 @@ public partial class MainWindow : Window
         {
             stopwatch.Start();
             LogMessage("Collecting files for Create/Update operation...");
-            var rootItems = SelectedItemsTreeView.ItemsSource as ObservableCollection<FileSystemItem> ?? [];
-            var checkedItemsList = new List<FileSystemItem>();
-            IsProgrammaticallyUpdatingTree = true;
-            try
+            List<FileSystemItem> filesToHash;
+            using (EnterWaitCursor())
             {
-                await foreach (var item in GetCheckedItems(rootItems, gracefulToken))
+                var rootItems = SelectedItemsTreeView.ItemsSource as ObservableCollection<FileSystemItem> ?? [];
+                var checkedItemsList = new List<FileSystemItem>();
+                IsProgrammaticallyUpdatingTree = true;
+                try
                 {
-                    checkedItemsList.Add(item);
+                    await foreach (var item in GetCheckedItems(rootItems, gracefulToken))
+                    {
+                        checkedItemsList.Add(item);
+                    }
+                }
+                finally
+                {
+                    IsProgrammaticallyUpdatingTree = false;
+                }
+                gracefulToken.ThrowIfCancellationRequested();
+                var checkedFiles = checkedItemsList
+                    .Where(item => !item.IsDirectory && !item.FullPath.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                if (checkedFiles.Count == 0)
+                {
+                    LogMessage("No eligible files selected for Create/Update operation.");
+                    return;
+                }
+
+                filesToHash = checkedFiles;
+                if (skipExistingEntries)
+                {
+                    LogMessage($"Checking existing .sha256 entries across {checkedFiles.Count} selected file(s)...");
+                    int skippedExistingCount = 0;
+                    filesToHash = await Task.Run(() =>
+                    {
+                        var shaCache = new Dictionary<string, Dictionary<string, Sha256Entry>>(StringComparer.OrdinalIgnoreCase);
+                        var remaining = new List<FileSystemItem>();
+                        foreach (FileSystemItem fileItem in checkedFiles)
+                        {
+                            gracefulToken.ThrowIfCancellationRequested();
+                            string dirPath = Path.GetDirectoryName(fileItem.FullPath) ?? Path.GetPathRoot(fileItem.FullPath)!;
+                            if (!shaCache.TryGetValue(dirPath, out Dictionary<string, Sha256Entry>? existingEntries))
+                            {
+                                string shaFileName = Path.GetPathRoot(dirPath) == dirPath ? ".sha256" : Path.GetFileName(dirPath) + ".sha256";
+                                string shaFilePath = Path.Combine(dirPath, shaFileName);
+                                existingEntries = ReadSha256File(shaFilePath);
+                                shaCache[dirPath] = existingEntries;
+                            }
+
+                            if (existingEntries.ContainsKey(fileItem.Name))
+                            {
+                                skippedExistingCount++;
+                            }
+                            else
+                            {
+                                remaining.Add(fileItem);
+                            }
+                        }
+
+                        return remaining;
+                    }, gracefulToken);
+
+                    LogMessage($"Resume filter: skipped {skippedExistingCount} file(s) already in .sha256; {filesToHash.Count} file(s) remaining to hash.");
+                    if (filesToHash.Count == 0)
+                    {
+                        LogMessage("All selected files already have .sha256 entries. Nothing to do.");
+                        return;
+                    }
                 }
             }
-            finally
-            {
-                IsProgrammaticallyUpdatingTree = false;
-            }
-            gracefulToken.ThrowIfCancellationRequested();
-            var checkedFiles = checkedItemsList
-                .Where(item => !item.IsDirectory && !item.FullPath.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase))
-                .ToList();
-            if (checkedFiles.Count == 0)
-            {
-                LogMessage("No eligible files selected for Create/Update operation.");
-                return;
-            }
+
+            _activeCreateTracker = new CreateRunTracker(filesToHash.Select(f => f.FullPath), makeHidden);
 
             int workerThreads = GetSelectedThreadCountClamped();
             SetUiForOperationState(true, workerThreads);
 
-            OverallProgressBar.Maximum = checkedFiles.Count;
-            OverallProgressText.Text = $"0/{checkedFiles.Count}";
-            LogMessage($"Found {checkedFiles.Count} files to process. Using {workerThreads} worker threads.");
-            var fileQueue = new ConcurrentQueue<FileSystemItem>(checkedFiles);
+            OverallProgressBar.Maximum = filesToHash.Count;
+            OverallProgressText.Text = $"0/{filesToHash.Count}";
+            LogMessage($"Found {filesToHash.Count} files to process. Using {workerThreads} worker threads.");
+            var fileQueue = new ConcurrentQueue<FileSystemItem>(filesToHash);
 
             var consumerTasks = new List<Task>();
+            long lastOverallReportTicks = 0;
+            hashingStopwatch.Start();
             for (int i = 0; i < workerThreads; i++)
             {
                 int slotIndex = i;
+                var slotProgress = new SlotProgressForwarder(slotIndex, progress);
                 consumerTasks.Add(Task.Run(async () =>
                 {
-                    while (fileQueue.TryDequeue(out var fileItem))
+                    long lastSlotReportTicks = 0;
+                    try
                     {
-                        gracefulToken.ThrowIfCancellationRequested();
-                        var fileInfo = new FileInfo(fileItem.FullPath);
-                        long fileSize = fileInfo.Length;
+                        while (true)
+                        {
+                            // Wait here while the Cancel dialog is open so no new files start before the user decides.
+                            _pauseGate.Wait(gracefulToken);
+                            gracefulToken.ThrowIfCancellationRequested();
 
-                        progress.Report(new ProgressReport
-                        {
-                            Type = ProgressReport.ReportType.SlotUpdate,
-                            UpdateType = ProgressReport.SlotUpdateType.Started,
-                            SlotIndex = slotIndex,
-                            FileName = fileItem.Name,
-                            FileSize = FormatFileSize(fileSize),
-                            FullFileSize = fileSize
-                        });
+                            if (!fileQueue.TryDequeue(out var fileItem))
+                            {
+                                break;
+                            }
 
-                        try
-                        {
-                            string hash = await CalculateSha256(fileItem.FullPath, forceToken, new Progress<ProgressReport>(p =>
-                            {
-                                p.SlotIndex = slotIndex;
-                                progress.Report(p);
-                            }));
-                            hashingResults[fileItem.FullPath] = hash;
+                            Interlocked.Increment(ref _activeWorkerCount);
+                            var fileInfo = new FileInfo(fileItem.FullPath);
+                            long fileSize = fileInfo.Length;
 
-                            progress.Report(new ProgressReport
+                            // Throttle small-file slot updates so fast NVMe/SSD drives do not flood the WPF Dispatcher.
+                            long nowTicks = Stopwatch.GetTimestamp();
+                            if (fileSize > LargeFileThreshold || nowTicks - lastSlotReportTicks >= UiProgressThrottleTicks)
                             {
-                                Type = ProgressReport.ReportType.SlotUpdate,
-                                UpdateType = ProgressReport.SlotUpdateType.InProgress,
-                                SlotIndex = slotIndex,
-                                ProgressPercentage = 100,
-                                StatusText = "Done"
-                            });
-                            await Task.Delay(250, gracefulToken);
-                        }
-                        catch (Exception fileEx) when (fileEx is not OperationCanceledException)
-                        {
-                            hashingErrorDetails.Add($"{fileItem.FullPath}: {fileEx.Message}");
-                            var slot = _workerSlots[slotIndex];
-                            progress.Report(new ProgressReport
+                                lastSlotReportTicks = nowTicks;
+                                progress.Report(new ProgressReport
+                                {
+                                    Type = ProgressReport.ReportType.SlotUpdate,
+                                    UpdateType = ProgressReport.SlotUpdateType.Started,
+                                    SlotIndex = slotIndex,
+                                    FileName = fileItem.Name,
+                                    FileSize = FormatFileSize(fileSize),
+                                    FullFileSize = fileSize
+                                });
+                            }
+
+                            try
                             {
-                                Type = ProgressReport.ReportType.SlotUpdate,
-                                UpdateType = ProgressReport.SlotUpdateType.InProgress,
-                                SlotIndex = slotIndex,
-                                ProgressPercentage = slot.ProgressPercentage,
-                                StatusText = "Error"
-                            });
-                            await Task.Delay(500, gracefulToken);
-                        }
-                        finally
-                        {
-                            int currentProgress = Interlocked.Increment(ref _totalFilesProcessed);
-                            progress.Report(new ProgressReport { Type = ProgressReport.ReportType.OverallFileCompleted, OverallProgress = currentProgress });
+                                string hash = await CalculateSha256(fileItem.FullPath, forceToken, slotProgress);
+                                _activeCreateTracker.RecordFileHashed(fileItem.FullPath, hash, hashingErrorDetails);
+                                Interlocked.Add(ref totalBytesHashed, fileSize);
+                            }
+                            catch (Exception fileEx) when (fileEx is not OperationCanceledException)
+                            {
+                                _activeCreateTracker.RecordFileFailed(fileItem.FullPath, hashingErrorDetails);
+                                hashingErrorDetails.Add($"{fileItem.FullPath}: {fileEx.Message}");
+                            }
+                            finally
+                            {
+                                Interlocked.Decrement(ref _activeWorkerCount);
+                                int currentProgress = Interlocked.Increment(ref _totalFilesProcessed);
+                                if (currentProgress == filesToHash.Count || TryConsumeThrottleWindow(ref lastOverallReportTicks))
+                                {
+                                    progress.Report(new ProgressReport { Type = ProgressReport.ReportType.OverallFileCompleted, OverallProgress = currentProgress });
+                                }
+                            }
                         }
                     }
-                    progress.Report(new ProgressReport { Type = ProgressReport.ReportType.SlotUpdate, UpdateType = ProgressReport.SlotUpdateType.Finished, SlotIndex = slotIndex });
+                    finally
+                    {
+                        // Always clear the slot to Idle even when exiting via graceful or forced cancellation.
+                        progress.Report(new ProgressReport { Type = ProgressReport.ReportType.SlotUpdate, UpdateType = ProgressReport.SlotUpdateType.Finished, SlotIndex = slotIndex });
+                    }
                 }, gracefulToken));
             }
             await Task.WhenAll(consumerTasks);
-            SaveHashingResults(hashingResults, hashingErrorDetails);
+            hashingStopwatch.Stop();
 
-            LogMessage($"Create/Update operation complete. Files processed: {_totalFilesProcessed}.");
-            ReportErrors("Processing", hashingErrorDetails);
-            if (DriveSelectComboBox.SelectedItem is DriveInfo selectedDrive)
+            if (_cancellationState != CancellationState.NotCancelled && !_saveProgressOnCancel)
             {
-                await RefreshTreeView(selectedDrive.Name);
+                var (deletedCount, restoredCount) = _activeCreateTracker.RevertAllFlushedDirectories(hashingErrorDetails);
+                LogMessage($"Operation canceled. Discarded progress from this run ({deletedCount} new .sha256 file(s) deleted, {restoredCount} existing .sha256 file(s) restored).");
+            }
+            else
+            {
+                int flushedFolders = _activeCreateTracker.FlushAllPendingDirectories(hashingErrorDetails);
+                LogMessage($"Create/Update operation complete. Files processed: {_totalFilesProcessed}, folders saved: {flushedFolders}.");
+            }
+
+            ReportErrors("Processing", hashingErrorDetails);
+            if (DriveSelectComboBox.SelectedItem is DriveComboBoxItem selectedDriveItem)
+            {
+                await RefreshTreeView(selectedDriveItem.Drive.Name);
             }
         }
         catch (OperationCanceledException)
         {
-            if (_cancellationState == CancellationState.ForcedCancelRequested)
+            if (_activeCreateTracker != null)
             {
-                LogMessage("Operation was aborted by the user. No partial results were saved.");
+                if (!_saveProgressOnCancel)
+                {
+                    var (deletedCount, restoredCount) = _activeCreateTracker.RevertAllFlushedDirectories(hashingErrorDetails);
+                    LogMessage($"Operation canceled. Discarded progress from this run ({deletedCount} new .sha256 file(s) deleted, {restoredCount} existing .sha256 file(s) restored).");
+                }
+                else
+                {
+                    int flushedFolders = _activeCreateTracker.FlushAllPendingDirectories(hashingErrorDetails);
+                    LogMessage($"Operation canceled. Saved completed hashes across {flushedFolders} folder(s).");
+                }
             }
             else
             {
-                LogMessage("Operation was canceled by the user. Saving partial results...");
-                SaveHashingResults(hashingResults, hashingErrorDetails);
+                LogMessage("Operation was canceled by the user.");
             }
+
             LogMessage($"Summary: {_totalFilesProcessed} files were processed before cancellation.");
             ReportErrors("Processing", hashingErrorDetails);
         }
@@ -636,60 +1268,34 @@ public partial class MainWindow : Window
         }
         finally
         {
+            hashingStopwatch.Stop();
             stopwatch.Stop();
-            LogMessage($"Total elapsed time: {stopwatch.Elapsed:g}");
+            if (totalBytesHashed > 0)
+            {
+                LogMessageBold(FormatThroughputSummary(totalBytesHashed, _totalFilesProcessed, hashingStopwatch.Elapsed));
+            }
+            LogMessage($"Total elapsed time: {FormatElapsed(stopwatch.Elapsed)}");
             SetUiForOperationState(false);
             _cancellationState = CancellationState.NotCancelled;
+            _activeOperation = ActiveOperationKind.None;
+            _activeCreateTracker = null;
+            _activeWorkerCount = 0;
+            _saveProgressOnCancel = true;
+            _pauseGate?.Dispose();
+            _pauseGate = null;
             _cancellationTokenSource?.Dispose();
             _forceCancellationTokenSource?.Dispose();
+            ScheduleExistingShaCountRefresh();
         }
-    }
-
-    // --- NEW: Helper method to save hash results to disk ---
-    private void SaveHashingResults(ConcurrentDictionary<string, string> hashingResults, ConcurrentBag<string> errorBag)
-    {
-        if (hashingResults.IsEmpty)
-        {
-            return;
-        }
-
-        LogMessage($"Writing {hashingResults.Count} hash entries to disk...");
-        bool makeHidden = false;
-        Dispatcher.Invoke(() => makeHidden = NewFileActionComboBox.SelectedIndex == 0);
-
-        var resultsByDirectory = hashingResults.Keys.GroupBy(path => Path.GetDirectoryName(path) ?? Path.GetPathRoot(path)!);
-        foreach (var dirGroup in resultsByDirectory)
-        {
-            string directoryPath = dirGroup.Key;
-            string sha256FileName = Path.GetPathRoot(directoryPath) == directoryPath ? ".sha256" : Path.GetFileName(directoryPath) + ".sha256";
-            string sha256FilePath = Path.Combine(directoryPath, sha256FileName);
-            try
-            {
-                Dictionary<string, Sha256Entry> shaEntries = ReadSha256File(sha256FilePath);
-                foreach (string filePath in dirGroup)
-                {
-                    if (hashingResults.TryGetValue(filePath, out var hash))
-                    {
-                        shaEntries[Path.GetFileName(filePath)] = new Sha256Entry(hash, Path.GetFileName(filePath));
-                    }
-                }
-
-                if (File.Exists(sha256FilePath)) { File.SetAttributes(sha256FilePath, File.GetAttributes(sha256FilePath) & ~FileAttributes.ReadOnly & ~FileAttributes.Hidden); }
-                WriteSha256File(sha256FilePath, [.. shaEntries.Values]);
-                if (makeHidden) { File.SetAttributes(sha256FilePath, File.GetAttributes(sha256FilePath) | FileAttributes.Hidden); }
-            }
-            catch (Exception ex)
-            {
-                errorBag.Add($"Error writing {sha256FilePath}: {ex.Message}");
-            }
-        }
-        LogMessage("Finished writing entries.");
     }
 
 
     private async void VerifyButton_Click(object sender, RoutedEventArgs e)
     {
+        _activeOperation = ActiveOperationKind.Verify;
         _cancellationState = CancellationState.NotCancelled;
+        _activeWorkerCount = 0;
+        _pauseGate = new ManualResetEventSlim(true);
         _cancellationTokenSource = new CancellationTokenSource();
         _forceCancellationTokenSource = new CancellationTokenSource();
         var gracefulToken = _cancellationTokenSource.Token;
@@ -732,6 +1338,8 @@ public partial class MainWindow : Window
         });
 
         int totalMatches = 0;
+        var hashingStopwatch = new Stopwatch();
+        long totalBytesHashed = 0;
         var mismatchDetails = new ConcurrentBag<string>();
         var missingFromShaDetails = new ConcurrentBag<string>();
         var missingOnDiskDetails = new ConcurrentBag<string>();
@@ -739,35 +1347,39 @@ public partial class MainWindow : Window
         {
             stopwatch.Start();
             LogMessage("Collecting files for Verify operation...");
-            var rootItems = SelectedItemsTreeView.ItemsSource as ObservableCollection<FileSystemItem> ?? [];
-            var checkedItemsList = new List<FileSystemItem>();
-            IsProgrammaticallyUpdatingTree = true;
-            try
+            ObservableCollection<FileSystemItem> rootItems;
+            List<FileSystemItem> checkedFiles;
+            bool isFullDriveVerification;
+            using (EnterWaitCursor())
             {
-                await foreach (var item in GetCheckedItems(rootItems, gracefulToken))
+                rootItems = SelectedItemsTreeView.ItemsSource as ObservableCollection<FileSystemItem> ?? [];
+                var checkedItemsList = new List<FileSystemItem>();
+                IsProgrammaticallyUpdatingTree = true;
+                try
                 {
-                    checkedItemsList.Add(item);
+                    await foreach (var item in GetCheckedItems(rootItems, gracefulToken))
+                    {
+                        checkedItemsList.Add(item);
+                    }
                 }
-            }
-            finally
-            {
-                IsProgrammaticallyUpdatingTree = false;
-            }
-            gracefulToken.ThrowIfCancellationRequested();
+                finally
+                {
+                    IsProgrammaticallyUpdatingTree = false;
+                }
+                gracefulToken.ThrowIfCancellationRequested();
 
-            bool isFullDriveVerification = false;
-            if (rootItems.Count == 1 && rootItems[0].IsChecked == true)
-            {
-                isFullDriveVerification = true;
-            }
+                isFullDriveVerification = rootItems.Count == 1 && rootItems[0].IsChecked == true;
 
-            var checkedFiles = checkedItemsList
-                .Where(item => !item.IsDirectory && !item.FullPath.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase))
-                .ToList();
-            if (checkedFiles.Count == 0)
-            {
-                LogMessage("No eligible files selected for Verify operation.");
-                return;
+                checkedFiles =
+                [
+                    .. checkedItemsList
+                        .Where(item => !item.IsDirectory && !item.FullPath.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase))
+                ];
+                if (checkedFiles.Count == 0)
+                {
+                    LogMessage("No eligible files selected for Verify operation.");
+                    return;
+                }
             }
 
             int workerThreads = GetSelectedThreadCountClamped();
@@ -779,90 +1391,110 @@ public partial class MainWindow : Window
             var fileQueue = new ConcurrentQueue<FileSystemItem>(checkedFiles);
 
             var consumerTasks = new List<Task>();
+            long lastOverallReportTicks = 0;
+            hashingStopwatch.Start();
             for (int i = 0; i < workerThreads; i++)
             {
                 int slotIndex = i;
+                var slotProgress = new SlotProgressForwarder(slotIndex, progress);
                 consumerTasks.Add(Task.Run(async () =>
                 {
                     var shaFileCache = new Dictionary<string, Dictionary<string, Sha256Entry>>(StringComparer.OrdinalIgnoreCase);
+                    long lastSlotReportTicks = 0;
 
-                    while (fileQueue.TryDequeue(out var fileItem))
+                    try
                     {
-                        gracefulToken.ThrowIfCancellationRequested();
-                        var fileInfo = new FileInfo(fileItem.FullPath);
-                        long fileSize = fileInfo.Length;
+                        while (true)
+                        {
+                            _pauseGate.Wait(gracefulToken);
+                            gracefulToken.ThrowIfCancellationRequested();
 
-                        progress.Report(new ProgressReport
-                        {
-                            Type = ProgressReport.ReportType.SlotUpdate,
-                            UpdateType = ProgressReport.SlotUpdateType.Started,
-                            SlotIndex = slotIndex,
-                            FileName = fileItem.Name,
-                            FileSize = FormatFileSize(fileSize),
-                            FullFileSize = fileSize
-                        });
-                        try
-                        {
-                            string directoryOrRootPath = Path.GetDirectoryName(fileItem.FullPath) ?? Path.GetPathRoot(fileItem.FullPath)!;
-                            if (!shaFileCache.TryGetValue(directoryOrRootPath, out Dictionary<string, Sha256Entry>? existingShaEntries))
+                            if (!fileQueue.TryDequeue(out var fileItem))
                             {
-                                string sha256FileName = Path.GetPathRoot(directoryOrRootPath) == directoryOrRootPath ? ".sha256" : Path.GetFileName(directoryOrRootPath) + ".sha256";
-                                string sha256FilePath = Path.Combine(directoryOrRootPath, sha256FileName);
-                                existingShaEntries = ReadSha256File(sha256FilePath);
-                                shaFileCache[directoryOrRootPath] = existingShaEntries;
+                                break;
                             }
 
-                            if (existingShaEntries.TryGetValue(fileItem.Name, out Sha256Entry? storedEntry))
+                            Interlocked.Increment(ref _activeWorkerCount);
+                            var fileInfo = new FileInfo(fileItem.FullPath);
+                            long fileSize = fileInfo.Length;
+
+                            // Throttle small-file slot updates so fast NVMe/SSD drives do not flood the WPF Dispatcher.
+                            long nowTicks = Stopwatch.GetTimestamp();
+                            if (fileSize > LargeFileThreshold || nowTicks - lastSlotReportTicks >= UiProgressThrottleTicks)
                             {
-                                if (File.Exists(fileItem.FullPath))
+                                lastSlotReportTicks = nowTicks;
+                                progress.Report(new ProgressReport
                                 {
-                                    string currentHash = await CalculateSha256(fileItem.FullPath, forceToken, new Progress<ProgressReport>(p =>
+                                    Type = ProgressReport.ReportType.SlotUpdate,
+                                    UpdateType = ProgressReport.SlotUpdateType.Started,
+                                    SlotIndex = slotIndex,
+                                    FileName = fileItem.Name,
+                                    FileSize = FormatFileSize(fileSize),
+                                    FullFileSize = fileSize
+                                });
+                            }
+
+                            try
+                            {
+                                string directoryOrRootPath = Path.GetDirectoryName(fileItem.FullPath) ?? Path.GetPathRoot(fileItem.FullPath)!;
+                                if (!shaFileCache.TryGetValue(directoryOrRootPath, out Dictionary<string, Sha256Entry>? existingShaEntries))
+                                {
+                                    string sha256FileName = Path.GetPathRoot(directoryOrRootPath) == directoryOrRootPath ? ".sha256" : Path.GetFileName(directoryOrRootPath) + ".sha256";
+                                    string sha256FilePath = Path.Combine(directoryOrRootPath, sha256FileName);
+                                    existingShaEntries = ReadSha256File(sha256FilePath);
+                                    shaFileCache[directoryOrRootPath] = existingShaEntries;
+                                }
+
+                                if (existingShaEntries.TryGetValue(fileItem.Name, out Sha256Entry? storedEntry))
+                                {
+                                    if (File.Exists(fileItem.FullPath))
                                     {
-                                        p.SlotIndex = slotIndex;
-                                        progress.Report(p);
-                                    }));
-                                    if (string.Equals(currentHash, storedEntry.Hash, StringComparison.OrdinalIgnoreCase))
-                                    {
-                                        Interlocked.Increment(ref totalMatches);
-                                        progress.Report(new ProgressReport { Type = ProgressReport.ReportType.SlotUpdate, UpdateType = ProgressReport.SlotUpdateType.InProgress, SlotIndex = slotIndex, ProgressPercentage = 100, StatusText = "Match" });
+                                        string currentHash = await CalculateSha256(fileItem.FullPath, forceToken, slotProgress);
+                                        Interlocked.Add(ref totalBytesHashed, fileSize);
+                                        if (string.Equals(currentHash, storedEntry.Hash, StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            Interlocked.Increment(ref totalMatches);
+                                        }
+                                        else
+                                        {
+                                            mismatchDetails.Add($"{fileItem.FullPath} (Hash mismatch)");
+                                        }
                                     }
                                     else
                                     {
-                                        mismatchDetails.Add($"{fileItem.FullPath} (Hash mismatch)");
-                                        progress.Report(new ProgressReport { Type = ProgressReport.ReportType.SlotUpdate, UpdateType = ProgressReport.SlotUpdateType.InProgress, SlotIndex = slotIndex, ProgressPercentage = 100, StatusText = "Mismatch" });
+                                        missingOnDiskDetails.Add($"{fileItem.FullPath} (File not found but in .sha256)");
                                     }
                                 }
                                 else
                                 {
-                                    missingOnDiskDetails.Add($"{fileItem.FullPath} (File not found but in .sha256)");
-                                    progress.Report(new ProgressReport { Type = ProgressReport.ReportType.SlotUpdate, UpdateType = ProgressReport.SlotUpdateType.InProgress, SlotIndex = slotIndex, ProgressPercentage = 100, StatusText = "Missing" });
+                                    missingFromShaDetails.Add($"{fileItem.FullPath} (Not found in .sha256 file)");
                                 }
                             }
-                            else
+                            catch (Exception fileEx) when (fileEx is not OperationCanceledException)
                             {
-                                missingFromShaDetails.Add($"{fileItem.FullPath} (Not found in .sha256 file)");
-                                progress.Report(new ProgressReport { Type = ProgressReport.ReportType.SlotUpdate, UpdateType = ProgressReport.SlotUpdateType.InProgress, SlotIndex = slotIndex, ProgressPercentage = 100, StatusText = "Not in .sha" });
+                                mismatchDetails.Add($"{fileItem.FullPath}: {fileEx.Message}");
                             }
-                            await Task.Delay(250, gracefulToken);
-                        }
-                        catch (Exception fileEx) when (fileEx is not OperationCanceledException)
-                        {
-                            mismatchDetails.Add($"{fileItem.FullPath}: {fileEx.Message}");
-                            var slot = _workerSlots[slotIndex];
-                            progress.Report(new ProgressReport { Type = ProgressReport.ReportType.SlotUpdate, UpdateType = ProgressReport.SlotUpdateType.InProgress, SlotIndex = slotIndex, ProgressPercentage = slot.ProgressPercentage, StatusText = "Error" });
-                            await Task.Delay(500, gracefulToken);
-                        }
-                        finally
-                        {
-                            int currentProgress = Interlocked.Increment(ref _totalFilesProcessed);
-                            progress.Report(new ProgressReport { Type = ProgressReport.ReportType.OverallFileCompleted, OverallProgress = currentProgress });
+                            finally
+                            {
+                                Interlocked.Decrement(ref _activeWorkerCount);
+                                int currentProgress = Interlocked.Increment(ref _totalFilesProcessed);
+                                if (currentProgress == checkedFiles.Count || TryConsumeThrottleWindow(ref lastOverallReportTicks))
+                                {
+                                    progress.Report(new ProgressReport { Type = ProgressReport.ReportType.OverallFileCompleted, OverallProgress = currentProgress });
+                                }
+                            }
                         }
                     }
-                    progress.Report(new ProgressReport { Type = ProgressReport.ReportType.SlotUpdate, UpdateType = ProgressReport.SlotUpdateType.Finished, SlotIndex = slotIndex });
+                    finally
+                    {
+                        // Always clear the slot to Idle even when exiting via graceful or forced cancellation.
+                        progress.Report(new ProgressReport { Type = ProgressReport.ReportType.SlotUpdate, UpdateType = ProgressReport.SlotUpdateType.Finished, SlotIndex = slotIndex });
+                    }
                 }, gracefulToken));
             }
 
             await Task.WhenAll(consumerTasks);
+            hashingStopwatch.Stop();
             int totalMismatches = mismatchDetails.Count;
             int totalMissingFromSha = missingFromShaDetails.Count;
             int totalMissingOnDisk = missingOnDiskDetails.Count;
@@ -885,6 +1517,7 @@ public partial class MainWindow : Window
                 LogMessage("Successful comparison. No errors.");
             }
 
+            string? savedLogFilePath = null;
             if (isFullDriveVerification)
             {
                 try
@@ -908,6 +1541,7 @@ public partial class MainWindow : Window
                     }
 
                     File.WriteAllText(filePath, logContent.ToString());
+                    savedLogFilePath = filePath;
                     LogMessage($"Full drive verification log saved to: {filePath}");
                 }
                 catch (Exception logEx)
@@ -915,6 +1549,25 @@ public partial class MainWindow : Window
                     LogMessage($"Failed to save verification log file: {logEx.Message}");
                 }
             }
+
+            // Stop timing before presenting the modal summary so reading the dialog does not inflate elapsed time.
+            stopwatch.Stop();
+            var resultsDialog = new VerifyResultsDialog(
+                _totalFilesProcessed,
+                totalMatches,
+                [.. mismatchDetails],
+                [.. missingFromShaDetails],
+                [.. missingOnDiskDetails],
+                totalBytesHashed,
+                hashingStopwatch.Elapsed,
+                stopwatch.Elapsed,
+                savedLogFilePath,
+                _lastSavedLogDirectory)
+            {
+                Owner = this
+            };
+            resultsDialog.ShowDialog();
+            _lastSavedLogDirectory = resultsDialog.LastSavedDirectory ?? _lastSavedLogDirectory;
         }
         catch (OperationCanceledException)
         {
@@ -937,10 +1590,19 @@ public partial class MainWindow : Window
         }
         finally
         {
+            hashingStopwatch.Stop();
             stopwatch.Stop();
-            LogMessage($"Total elapsed time: {stopwatch.Elapsed:g}");
+            if (totalBytesHashed > 0)
+            {
+                LogMessageBold(FormatThroughputSummary(totalBytesHashed, _totalFilesProcessed, hashingStopwatch.Elapsed));
+            }
+            LogMessage($"Total elapsed time: {FormatElapsed(stopwatch.Elapsed)}");
             SetUiForOperationState(false);
             _cancellationState = CancellationState.NotCancelled;
+            _activeOperation = ActiveOperationKind.None;
+            _activeWorkerCount = 0;
+            _pauseGate?.Dispose();
+            _pauseGate = null;
             _cancellationTokenSource?.Dispose();
             _forceCancellationTokenSource?.Dispose();
         }
@@ -955,7 +1617,10 @@ public partial class MainWindow : Window
 
         var selectedActionIndex = ExistingShaFileActionsComboBox.SelectedIndex;
         var actionText = ((ComboBoxItem)ExistingShaFileActionsComboBox.SelectedItem).Content.ToString() ?? "perform this action";
-        var result = ThemedMessageBox.Show($"Are you sure you want to {actionText.ToLowerInvariant()} for all selected items?",
+        string countNote = _lastExistingShaCount.HasValue
+            ? $" ({_lastExistingShaCount.Value:N0} .sha256 file(s) found)"
+            : string.Empty;
+        var result = ThemedMessageBox.Show($"Are you sure you want to {actionText.ToLowerInvariant()}{countNote} for all selected items?",
                                      "Confirm Action", MessageBoxButton.OKCancel, MessageBoxImage.Warning);
         if (result != MessageBoxResult.OK)
         {
@@ -964,6 +1629,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        _activeOperation = ActiveOperationKind.ExistingShaActions;
         _cancellationTokenSource = new CancellationTokenSource();
         var token = _cancellationTokenSource.Token;
         var stopwatch = new Stopwatch();
@@ -972,22 +1638,36 @@ public partial class MainWindow : Window
         {
             stopwatch.Start();
             LogMessage($"Collecting items for: {actionText}...");
-            var rootItems = SelectedItemsTreeView.ItemsSource as ObservableCollection<FileSystemItem> ?? [];
-            var checkedItemsList = new List<FileSystemItem>();
-            await foreach (var item in GetCheckedItems(rootItems, token))
+            List<string?> directoriesToProcess;
+            using (EnterWaitCursor())
             {
-                checkedItemsList.Add(item);
-            }
-            token.ThrowIfCancellationRequested();
-            var directoriesToProcess = checkedItemsList
-                .Select(item => item.IsDirectory ? item.FullPath : Path.GetDirectoryName(item.FullPath))
-                .Where(dir => !string.IsNullOrEmpty(dir))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
-            if (directoriesToProcess.Count == 0)
-            {
-                LogMessage("No eligible files or directories selected for this action.");
-                return;
+                var rootItems = SelectedItemsTreeView.ItemsSource as ObservableCollection<FileSystemItem> ?? [];
+                var checkedItemsList = new List<FileSystemItem>();
+                IsProgrammaticallyUpdatingTree = true;
+                try
+                {
+                    await foreach (var item in GetCheckedItems(rootItems, token))
+                    {
+                        checkedItemsList.Add(item);
+                    }
+                }
+                finally
+                {
+                    IsProgrammaticallyUpdatingTree = false;
+                }
+                token.ThrowIfCancellationRequested();
+                directoriesToProcess =
+                [
+                    .. checkedItemsList
+                        .Select(item => item.IsDirectory ? item.FullPath : Path.GetDirectoryName(item.FullPath))
+                        .Where(dir => !string.IsNullOrEmpty(dir))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                ];
+                if (directoriesToProcess.Count == 0)
+                {
+                    LogMessage("No eligible files or directories selected for this action.");
+                    return;
+                }
             }
 
             SetUiForOperationState(true, 1);
@@ -1062,27 +1742,37 @@ public partial class MainWindow : Window
         finally
         {
             stopwatch.Stop();
-            LogMessage($"Total elapsed time: {stopwatch.Elapsed:g}");
+            LogMessage($"Total elapsed time: {FormatElapsed(stopwatch.Elapsed)}");
             SetUiForOperationState(false);
+            _activeOperation = ActiveOperationKind.None;
             _cancellationTokenSource?.Dispose();
             _cancellationTokenSource = null;
             ExistingShaFileActionsComboBox.SelectedIndex = 0;
+            ScheduleExistingShaCountRefresh();
         }
     }
 
     private async void CountEntriesButton_Click(object sender, RoutedEventArgs e)
     {
         IsEnabled = false;
-        Mouse.OverrideCursor = Cursors.Wait;
+        IDisposable? waitCursor = EnterWaitCursor();
 
         try
         {
             LogMessage("Counting .sha256 entries for selected files...");
             var rootItems = SelectedItemsTreeView.ItemsSource as ObservableCollection<FileSystemItem> ?? [];
             var checkedItemsList = new List<FileSystemItem>();
-            await foreach (var item in GetCheckedItems(rootItems, CancellationToken.None))
+            IsProgrammaticallyUpdatingTree = true;
+            try
             {
-                checkedItemsList.Add(item);
+                await foreach (var item in GetCheckedItems(rootItems, CancellationToken.None))
+                {
+                    checkedItemsList.Add(item);
+                }
+            }
+            finally
+            {
+                IsProgrammaticallyUpdatingTree = false;
             }
 
             var checkedFiles = checkedItemsList
@@ -1091,6 +1781,8 @@ public partial class MainWindow : Window
             if (checkedFiles.Count == 0)
             {
                 LogMessage("No eligible files selected to count.");
+                waitCursor.Dispose();
+                waitCursor = null;
                 ThemedMessageBox.Show("No eligible files were selected.", "Count Entries", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
@@ -1131,6 +1823,10 @@ public partial class MainWindow : Window
             LogMessage($"Files WITH an entry in a .sha256 file: {filesWithEntry}");
             LogMessage($"Files WITHOUT an entry in a .sha256 file: {filesWithoutEntry}");
 
+            // Restore the normal arrow cursor before displaying the summary dialog.
+            waitCursor.Dispose();
+            waitCursor = null;
+
             string message = $"Counting complete for {checkedFiles.Count} selected files.\n\n" +
                              $"Files with an entry: {filesWithEntry}\n" +
                              $"Files without an entry: {filesWithoutEntry}\n\n" +
@@ -1139,8 +1835,8 @@ public partial class MainWindow : Window
         }
         finally
         {
+            waitCursor?.Dispose();
             IsEnabled = true;
-            Mouse.OverrideCursor = null;
         }
     }
 
@@ -1218,12 +1914,23 @@ public partial class MainWindow : Window
                 return;
             }
 
+            _activeOperation = (type == ComparisonType.Sha256 && action is Sha256Action.GenerateOverwriteHidden or Sha256Action.GenerateOverwriteVisible)
+                ? ActiveOperationKind.CompareFoldersWithShaWrite
+                : ActiveOperationKind.CompareFolders;
             _cancellationState = CancellationState.NotCancelled;
+            _saveProgressOnCancel = true;
+            _activeWorkerCount = 0;
+            _compareProcessedCount = 0;
+            _pauseGate = new ManualResetEventSlim(true);
             _cancellationTokenSource = new CancellationTokenSource();
             _forceCancellationTokenSource = new CancellationTokenSource();
+            Dictionary<string, FileComparisonMetadata>? capturedFilesA = null;
+            Dictionary<string, FileComparisonMetadata>? capturedFilesB = null;
             var gracefulToken = _cancellationTokenSource.Token;
             var forceToken = _forceCancellationTokenSource.Token;
             var stopwatch = new Stopwatch();
+            var hashingStopwatch = new Stopwatch();
+            long totalBytesHashed = 0;
 
             int workerThreads = (type is ComparisonType.Crc64 or ComparisonType.Sha256) ? GetSelectedThreadCountClamped() : 0;
             SetUiForOperationState(true, workerThreads);
@@ -1285,11 +1992,13 @@ public partial class MainWindow : Window
                     // 1. Scan Folder A
                     progress.Report(new ProgressReport { Type = ProgressReport.ReportType.StatusMessage, Message = $"Scanning '{firstFolder}'..." });
                     var filesA = await ScanFolderAsync(firstFolder, skipLargeFiles, gracefulToken);
+                    capturedFilesA = filesA;
                     progress.Report(new ProgressReport { Type = ProgressReport.ReportType.StatusMessage, Message = $"Found {filesA.Count} files in '{firstFolder}'." });
 
                     // 2. Scan Folder B
                     progress.Report(new ProgressReport { Type = ProgressReport.ReportType.StatusMessage, Message = $"Scanning '{secondFolder}'..." });
                     var filesB = await ScanFolderAsync(secondFolder, skipLargeFiles, gracefulToken);
+                    capturedFilesB = filesB;
                     progress.Report(new ProgressReport { Type = ProgressReport.ReportType.StatusMessage, Message = $"Found {filesB.Count} files in '{secondFolder}'." });
 
                     int matches = 0;
@@ -1453,113 +2162,122 @@ public partial class MainWindow : Window
                             });
 
                             int processedCount = 0;
+                            long lastOverallReportTicks = 0;
                             var pairQueue = new ConcurrentQueue<(FileComparisonMetadata A, FileComparisonMetadata B)>(equalSizePairs);
                             var consumerTasks = new List<Task>();
+                            hashingStopwatch.Start();
 
                             for (int i = 0; i < workerThreads; i++)
                             {
                                 int slotIndex = i;
                                 consumerTasks.Add(Task.Run(async () =>
                                 {
-                                    while (pairQueue.TryDequeue(out var pair))
+                                    long lastSlotReportTicks = 0;
+                                    try
                                     {
-                                        gracefulToken.ThrowIfCancellationRequested();
-                                        var metaA = pair.A;
-                                        var metaB = pair.B;
+                                        while (true)
+                                        {
+                                            _pauseGate.Wait(gracefulToken);
+                                            gracefulToken.ThrowIfCancellationRequested();
 
+                                            if (!pairQueue.TryDequeue(out var pair))
+                                            {
+                                                break;
+                                            }
+
+                                            Interlocked.Increment(ref _activeWorkerCount);
+                                            var metaA = pair.A;
+                                            var metaB = pair.B;
+
+                                            bool isLargeFile = metaA.Size > LargeFileThreshold;
+                                            long nowTicks = Stopwatch.GetTimestamp();
+                                            if (isLargeFile || nowTicks - lastSlotReportTicks >= UiProgressThrottleTicks)
+                                            {
+                                                lastSlotReportTicks = nowTicks;
+                                                progress.Report(new ProgressReport
+                                                {
+                                                    Type = ProgressReport.ReportType.SlotUpdate,
+                                                    UpdateType = ProgressReport.SlotUpdateType.Started,
+                                                    SlotIndex = slotIndex,
+                                                    FileName = metaA.RelativePath,
+                                                    FileSize = FormatFileSize(metaA.Size),
+                                                    FullFileSize = metaA.Size
+                                                });
+                                            }
+
+                                            try
+                                            {
+                                                if (isLargeFile)
+                                                {
+                                                    progress.Report(new ProgressReport
+                                                    {
+                                                        Type = ProgressReport.ReportType.SlotUpdate,
+                                                        UpdateType = ProgressReport.SlotUpdateType.InProgress,
+                                                        SlotIndex = slotIndex,
+                                                        ProgressPercentage = 0,
+                                                        StatusText = "CRC64 A..."
+                                                    });
+                                                }
+                                                ulong crcA = await Crc64.CalculateAsync(metaA.FullPath, forceToken, progress, slotIndex);
+
+                                                if (isLargeFile)
+                                                {
+                                                    progress.Report(new ProgressReport
+                                                    {
+                                                        Type = ProgressReport.ReportType.SlotUpdate,
+                                                        UpdateType = ProgressReport.SlotUpdateType.InProgress,
+                                                        SlotIndex = slotIndex,
+                                                        ProgressPercentage = 0,
+                                                        StatusText = "CRC64 B..."
+                                                    });
+                                                }
+                                                ulong crcB = await Crc64.CalculateAsync(metaB.FullPath, forceToken, progress, slotIndex);
+                                                Interlocked.Add(ref totalBytesHashed, metaA.Size + metaB.Size);
+
+                                                if (crcA == crcB)
+                                                {
+                                                    Interlocked.Increment(ref matches);
+                                                }
+                                                else
+                                                {
+                                                    mismatchesCrc.Add($"{metaA.RelativePath} (CRC64 mismatch: {crcA:X16} vs {crcB:X16})");
+                                                }
+                                            }
+                                            catch (Exception fileEx) when (fileEx is not OperationCanceledException)
+                                            {
+                                                mismatchesCrc.Add($"{metaA.RelativePath} (Error: {fileEx.Message})");
+                                            }
+                                            finally
+                                            {
+                                                Interlocked.Decrement(ref _activeWorkerCount);
+                                                int currentProgress = Interlocked.Increment(ref processedCount);
+                                                Interlocked.Exchange(ref _compareProcessedCount, currentProgress);
+                                                if (currentProgress == equalSizePairs.Count || TryConsumeThrottleWindow(ref lastOverallReportTicks))
+                                                {
+                                                    progress.Report(new ProgressReport
+                                                    {
+                                                        Type = ProgressReport.ReportType.OverallFileCompleted,
+                                                        OverallProgress = currentProgress
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        // Always clear the slot to Idle even when exiting via graceful or forced cancellation.
                                         progress.Report(new ProgressReport
                                         {
                                             Type = ProgressReport.ReportType.SlotUpdate,
-                                            UpdateType = ProgressReport.SlotUpdateType.Started,
-                                            SlotIndex = slotIndex,
-                                            FileName = metaA.RelativePath,
-                                            FileSize = FormatFileSize(metaA.Size),
-                                            FullFileSize = metaA.Size
+                                            UpdateType = ProgressReport.SlotUpdateType.Finished,
+                                            SlotIndex = slotIndex
                                         });
-
-                                        try
-                                        {
-                                            progress.Report(new ProgressReport
-                                            {
-                                                Type = ProgressReport.ReportType.SlotUpdate,
-                                                UpdateType = ProgressReport.SlotUpdateType.InProgress,
-                                                SlotIndex = slotIndex,
-                                                ProgressPercentage = 0,
-                                                StatusText = "CRC64 A..."
-                                            });
-                                            ulong crcA = await Crc64.CalculateAsync(metaA.FullPath, forceToken, progress, slotIndex);
-
-                                            progress.Report(new ProgressReport
-                                            {
-                                                Type = ProgressReport.ReportType.SlotUpdate,
-                                                UpdateType = ProgressReport.SlotUpdateType.InProgress,
-                                                SlotIndex = slotIndex,
-                                                ProgressPercentage = 0,
-                                                StatusText = "CRC64 B..."
-                                            });
-                                            ulong crcB = await Crc64.CalculateAsync(metaB.FullPath, forceToken, progress, slotIndex);
-
-                                            if (crcA == crcB)
-                                            {
-                                                Interlocked.Increment(ref matches);
-                                                progress.Report(new ProgressReport
-                                                {
-                                                    Type = ProgressReport.ReportType.SlotUpdate,
-                                                    UpdateType = ProgressReport.SlotUpdateType.InProgress,
-                                                    SlotIndex = slotIndex,
-                                                    ProgressPercentage = 100,
-                                                    StatusText = "Match"
-                                                });
-                                            }
-                                            else
-                                            {
-                                                mismatchesCrc.Add($"{metaA.RelativePath} (CRC64 mismatch: {crcA:X16} vs {crcB:X16})");
-                                                progress.Report(new ProgressReport
-                                                {
-                                                    Type = ProgressReport.ReportType.SlotUpdate,
-                                                    UpdateType = ProgressReport.SlotUpdateType.InProgress,
-                                                    SlotIndex = slotIndex,
-                                                    ProgressPercentage = 100,
-                                                    StatusText = "Mismatch"
-                                                });
-                                            }
-
-                                            await Task.Delay(250, gracefulToken);
-                                        }
-                                        catch (Exception fileEx) when (fileEx is not OperationCanceledException)
-                                        {
-                                            mismatchesCrc.Add($"{metaA.RelativePath} (Error: {fileEx.Message})");
-                                            progress.Report(new ProgressReport
-                                            {
-                                                Type = ProgressReport.ReportType.SlotUpdate,
-                                                UpdateType = ProgressReport.SlotUpdateType.InProgress,
-                                                SlotIndex = slotIndex,
-                                                ProgressPercentage = 100,
-                                                StatusText = "Error"
-                                            });
-                                            await Task.Delay(500, gracefulToken);
-                                        }
-                                        finally
-                                        {
-                                            int currentProgress = Interlocked.Increment(ref processedCount);
-                                            progress.Report(new ProgressReport
-                                            {
-                                                Type = ProgressReport.ReportType.OverallFileCompleted,
-                                                OverallProgress = currentProgress
-                                            });
-                                        }
                                     }
-
-                                    progress.Report(new ProgressReport
-                                    {
-                                        Type = ProgressReport.ReportType.SlotUpdate,
-                                        UpdateType = ProgressReport.SlotUpdateType.Finished,
-                                        SlotIndex = slotIndex
-                                    });
                                 }, gracefulToken));
                             }
 
                             await Task.WhenAll(consumerTasks);
+                            hashingStopwatch.Stop();
                         }
                         else
                         {
@@ -1749,94 +2467,89 @@ public partial class MainWindow : Window
                             });
 
                             int processedCount = 0;
+                            long lastOverallReportTicks = 0;
                             var fileQueue = new ConcurrentQueue<FileComparisonMetadata>(uniqueFilesToHash);
                             var consumerTasks = new List<Task>();
+                            hashingStopwatch.Start();
 
                             for (int i = 0; i < workerThreads; i++)
                             {
                                 int slotIndex = i;
+                                var slotProgress = new SlotProgressForwarder(slotIndex, progress);
                                 consumerTasks.Add(Task.Run(async () =>
                                 {
-                                    while (fileQueue.TryDequeue(out var meta))
+                                    long lastSlotReportTicks = 0;
+                                    try
                                     {
-                                        gracefulToken.ThrowIfCancellationRequested();
+                                        while (true)
+                                        {
+                                            _pauseGate.Wait(gracefulToken);
+                                            gracefulToken.ThrowIfCancellationRequested();
 
+                                            if (!fileQueue.TryDequeue(out var meta))
+                                            {
+                                                break;
+                                            }
+
+                                            Interlocked.Increment(ref _activeWorkerCount);
+
+                                            long nowTicks = Stopwatch.GetTimestamp();
+                                            if (meta.Size > LargeFileThreshold || nowTicks - lastSlotReportTicks >= UiProgressThrottleTicks)
+                                            {
+                                                lastSlotReportTicks = nowTicks;
+                                                progress.Report(new ProgressReport
+                                                {
+                                                    Type = ProgressReport.ReportType.SlotUpdate,
+                                                    UpdateType = ProgressReport.SlotUpdateType.Started,
+                                                    SlotIndex = slotIndex,
+                                                    // Include the root folder name so files from Folder A and Folder B are distinguishable in the progress list.
+                                                    FileName = meta.DisplayPath,
+                                                    FileSize = FormatFileSize(meta.Size),
+                                                    FullFileSize = meta.Size
+                                                });
+                                            }
+
+                                            try
+                                            {
+                                                string hash = await CalculateSha256(meta.FullPath, forceToken, slotProgress);
+                                                meta.Sha256Hash = hash;
+                                                Interlocked.Add(ref totalBytesHashed, meta.Size);
+                                            }
+                                            catch (Exception fileEx) when (fileEx is not OperationCanceledException)
+                                            {
+                                                mismatchesSha.Add($"{meta.RelativePath} (Error: {fileEx.Message})");
+                                            }
+                                            finally
+                                            {
+                                                Interlocked.Decrement(ref _activeWorkerCount);
+                                                int currentProgress = Interlocked.Increment(ref processedCount);
+                                                Interlocked.Exchange(ref _compareProcessedCount, currentProgress);
+                                                if (currentProgress == uniqueFilesToHash.Count || TryConsumeThrottleWindow(ref lastOverallReportTicks))
+                                                {
+                                                    progress.Report(new ProgressReport
+                                                    {
+                                                        Type = ProgressReport.ReportType.OverallFileCompleted,
+                                                        OverallProgress = currentProgress
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        // Always clear the slot to Idle even when exiting via graceful or forced cancellation.
                                         progress.Report(new ProgressReport
                                         {
                                             Type = ProgressReport.ReportType.SlotUpdate,
-                                            UpdateType = ProgressReport.SlotUpdateType.Started,
-                                            SlotIndex = slotIndex,
-                                            // Include the root folder name so files from Folder A and Folder B are distinguishable in the progress list.
-                                            FileName = meta.DisplayPath,
-                                            FileSize = FormatFileSize(meta.Size),
-                                            FullFileSize = meta.Size
+                                            UpdateType = ProgressReport.SlotUpdateType.Finished,
+                                            SlotIndex = slotIndex
                                         });
-
-                                        try
-                                        {
-                                            string hash = await CalculateSha256(meta.FullPath, forceToken, new Progress<ProgressReport>(p =>
-                                            {
-                                                p.SlotIndex = slotIndex;
-                                                progress.Report(p);
-                                            }));
-
-                                            meta.Sha256Hash = hash;
-
-                                            progress.Report(new ProgressReport
-                                            {
-                                                Type = ProgressReport.ReportType.SlotUpdate,
-                                                UpdateType = ProgressReport.SlotUpdateType.InProgress,
-                                                SlotIndex = slotIndex,
-                                                ProgressPercentage = 100,
-                                                StatusText = "Done"
-                                            });
-
-                                            await Task.Delay(250, gracefulToken);
-                                        }
-                                        catch (Exception fileEx) when (fileEx is not OperationCanceledException)
-                                        {
-                                            mismatchesSha.Add($"{meta.RelativePath} (Error: {fileEx.Message})");
-                                            progress.Report(new ProgressReport
-                                            {
-                                                Type = ProgressReport.ReportType.SlotUpdate,
-                                                UpdateType = ProgressReport.SlotUpdateType.InProgress,
-                                                SlotIndex = slotIndex,
-                                                ProgressPercentage = 100,
-                                                StatusText = "Error"
-                                            });
-                                            await Task.Delay(500, gracefulToken);
-                                        }
-                                        catch (OperationCanceledException)
-                                        {
-                                            progress.Report(new ProgressReport
-                                            {
-                                                Type = ProgressReport.ReportType.SlotUpdate,
-                                                UpdateType = ProgressReport.SlotUpdateType.Finished,
-                                                SlotIndex = slotIndex
-                                            });
-                                            throw;
-                                        }
-                                        finally
-                                        {
-                                            int currentProgress = Interlocked.Increment(ref processedCount);
-                                            progress.Report(new ProgressReport
-                                            {
-                                                Type = ProgressReport.ReportType.OverallFileCompleted,
-                                                OverallProgress = currentProgress
-                                            });
-                                        }
                                     }
-
-                                    progress.Report(new ProgressReport
-                                    {
-                                        Type = ProgressReport.ReportType.SlotUpdate,
-                                        UpdateType = ProgressReport.SlotUpdateType.Finished,
-                                        SlotIndex = slotIndex
-                                    });
                                 }, gracefulToken));
                             }
 
                             await Task.WhenAll(consumerTasks);
+                            hashingStopwatch.Stop();
                         }
                         else
                         {
@@ -1930,7 +2643,33 @@ public partial class MainWindow : Window
             }
             catch (OperationCanceledException)
             {
-                if (_cancellationState == CancellationState.ForcedCancelRequested)
+                if (_activeOperation == ActiveOperationKind.CompareFoldersWithShaWrite && _saveProgressOnCancel &&
+                    capturedFilesA != null && capturedFilesB != null)
+                {
+                    bool makeHidden = action == Sha256Action.GenerateOverwriteHidden;
+                    var partialA = capturedFilesA
+                        .Where(kvp => !string.IsNullOrEmpty(kvp.Value.Sha256Hash))
+                        .ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.OrdinalIgnoreCase);
+                    var partialB = capturedFilesB
+                        .Where(kvp => !string.IsNullOrEmpty(kvp.Value.Sha256Hash))
+                        .ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.OrdinalIgnoreCase);
+
+                    if (partialA.Count > 0)
+                    {
+                        SaveSha256Files(partialA, makeHidden, overwrite: false);
+                    }
+                    if (partialB.Count > 0)
+                    {
+                        SaveSha256Files(partialB, makeHidden, overwrite: false);
+                    }
+
+                    LogMessage($"Folder comparison canceled. Saved {partialA.Count + partialB.Count} completed hash(es) to .sha256 files.");
+                }
+                else if (_activeOperation == ActiveOperationKind.CompareFoldersWithShaWrite && !_saveProgressOnCancel)
+                {
+                    LogMessage("Folder comparison canceled. Discarded all progress from this run (no .sha256 files written).");
+                }
+                else if (_cancellationState == CancellationState.ForcedCancelRequested)
                 {
                     LogMessage("Folder comparison aborted by the user.");
                 }
@@ -1945,10 +2684,21 @@ public partial class MainWindow : Window
             }
             finally
             {
+                hashingStopwatch.Stop();
                 stopwatch.Stop();
-                LogMessage($"Total elapsed time: {stopwatch.Elapsed:g}");
+                if (totalBytesHashed > 0)
+                {
+                    LogMessageBold(FormatThroughputSummary(totalBytesHashed, _compareProcessedCount, hashingStopwatch.Elapsed));
+                }
+                LogMessage($"Total elapsed time: {FormatElapsed(stopwatch.Elapsed)}");
                 SetUiForOperationState(false);
                 _cancellationState = CancellationState.NotCancelled;
+                _activeOperation = ActiveOperationKind.None;
+                _activeWorkerCount = 0;
+                _compareProcessedCount = 0;
+                _saveProgressOnCancel = true;
+                _pauseGate?.Dispose();
+                _pauseGate = null;
                 _cancellationTokenSource?.Dispose();
                 _forceCancellationTokenSource?.Dispose();
             }
@@ -2009,26 +2759,146 @@ public partial class MainWindow : Window
         return Convert.ToHexStringLower(sha256.Hash!);
     }
 
+    /// <summary>
+    /// Handles clicking the Cancel button: cancels fast read-only/file-attribute actions immediately,
+    /// aborts active files immediately if already gracefully stopping, or pauses new files and opens
+    /// <see cref="CancelOperationDialog"/> for hashing operations.
+    /// </summary>
     private void CancelOperationButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_cancellationState == CancellationState.NotCancelled)
+        // Fast single-click cancel for Benchmark and Existing .sha256 file actions.
+        if (_activeOperation is ActiveOperationKind.Benchmark or ActiveOperationKind.ExistingShaActions)
         {
-            _cancellationState = CancellationState.GracefulCancelRequested;
             _cancellationTokenSource?.Cancel();
-            CancelOperationButton.Content = "Cancel Again to Abort";
-            CancelOperationButton.SetResourceReference(BackgroundProperty, "CancelActiveBrush");
-            CancelOperationButton.SetResourceReference(ForegroundProperty, "CancelActiveTextBrush");
-            LogMessage("Cancellation requested. Finishing active files...");
-            LogMessage("Press cancel again to abort all operations immediately.");
+            CancelOperationButton.Content = "Canceling...";
+            CancelOperationButton.IsEnabled = false;
+            LogMessage(_activeOperation == ActiveOperationKind.Benchmark
+                ? "Benchmark cancellation requested..."
+                : "Action cancellation requested...");
+            return;
         }
-        else if (_cancellationState == CancellationState.GracefulCancelRequested)
+
+        // Escape hatch if the user already chose "Finish active file(s)" and wants to interrupt a large active file now.
+        if (_cancellationState == CancellationState.GracefulCancelRequested)
         {
             _cancellationState = CancellationState.ForcedCancelRequested;
             _forceCancellationTokenSource?.Cancel();
             CancelOperationButton.Content = "Aborting...";
             CancelOperationButton.IsEnabled = false;
-            LogMessage("Forced cancellation requested. Aborting all active files...");
+            LogMessage(_saveProgressOnCancel
+                ? "Aborting active file(s) immediately (completed hashes will still be saved)..."
+                : "Aborting active file(s) immediately (progress from this run will be discarded)...");
+            return;
         }
+
+        if (_cancellationState != CancellationState.NotCancelled)
+        {
+            return;
+        }
+
+        // 1. Pause dequeuing new files and suppress automatic folder flushes while the user decides.
+        _pauseGate?.Reset();
+        _activeCreateTracker?.SetSuppressFlushing(true);
+
+        int activeFiles = Volatile.Read(ref _activeWorkerCount);
+        string activeNote = activeFiles == 1 ? "1 file currently hashing" : $"{activeFiles} files currently hashing";
+        bool showSaveOption = _activeOperation is ActiveOperationKind.CreateUpdate or ActiveOperationKind.CompareFoldersWithShaWrite;
+
+        string operationTitle = _activeOperation switch
+        {
+            ActiveOperationKind.CreateUpdate => "Create/Update Operation",
+            ActiveOperationKind.Verify => "Verify Operation",
+            ActiveOperationKind.CompareFolders or ActiveOperationKind.CompareFoldersWithShaWrite => "Folder Comparison",
+            _ => "Operation"
+        };
+
+        string statusSummary = _activeOperation switch
+        {
+            ActiveOperationKind.CreateUpdate when _activeCreateTracker != null =>
+                $"Completed so far: {_activeCreateTracker.TotalCompletedFiles} file(s) across {_activeCreateTracker.CompletedFolderCount} finished folder(s) ({activeNote}).",
+            ActiveOperationKind.CompareFolders or ActiveOperationKind.CompareFoldersWithShaWrite =>
+                $"Processed so far: {Volatile.Read(ref _compareProcessedCount)} item(s) ({activeNote}).",
+            _ =>
+                $"Processed so far: {Volatile.Read(ref _totalFilesProcessed)} file(s) ({activeNote})."
+        };
+
+        string? saveSubtext = _activeOperation == ActiveOperationKind.CompareFoldersWithShaWrite
+            ? "Uncheck to discard all hashes calculated during this run without modifying any .sha256 files."
+            : null;
+
+        var dialog = new CancelOperationDialog(operationTitle, statusSummary, showSaveOption, saveSubtext)
+        {
+            Owner = this
+        };
+
+        // 2. If the user closes the dialog or chooses Keep Running, flush any held folders and resume immediately.
+        if (dialog.ShowDialog() != true)
+        {
+            if (_activeCreateTracker != null)
+            {
+                var resumeErrors = new ConcurrentBag<string>();
+                _activeCreateTracker.FlushCompletedPendingDirectories(resumeErrors);
+                ReportErrors("Processing", resumeErrors);
+            }
+            _pauseGate?.Set();
+            return;
+        }
+
+        // 3. Apply the user's chosen stop timing and save/discard preference.
+        _saveProgressOnCancel = showSaveOption && dialog.SaveCompletedHashes;
+        _activeCreateTracker?.SetSuppressFlushing(!_saveProgressOnCancel);
+
+        if (dialog.SelectedStopMode == CancelStopMode.AbortImmediately)
+        {
+            _cancellationState = CancellationState.ForcedCancelRequested;
+            _cancellationTokenSource?.Cancel();
+            _forceCancellationTokenSource?.Cancel();
+            _pauseGate?.Set();
+            CancelOperationButton.Content = "Aborting...";
+            CancelOperationButton.IsEnabled = false;
+            LogMessage(_saveProgressOnCancel
+                ? "Aborting active file(s) immediately (completed hashes will be saved)..."
+                : "Aborting active file(s) immediately (discarding progress from this run)...");
+        }
+        else
+        {
+            _cancellationState = CancellationState.GracefulCancelRequested;
+            _cancellationTokenSource?.Cancel();
+            _pauseGate?.Set();
+            CancelOperationButton.Content = "Abort Now";
+            CancelOperationButton.SetResourceReference(BackgroundProperty, "CancelActiveBrush");
+            CancelOperationButton.SetResourceReference(ForegroundProperty, "CancelActiveTextBrush");
+            LogMessage(_saveProgressOnCancel
+                ? "Stopping after active file(s) finish (completed hashes will be saved)..."
+                : "Stopping after active file(s) finish (progress from this run will be discarded)...");
+        }
+    }
+
+    /// <summary>
+    /// Formats a human-readable total elapsed duration rounded to hundredths of a second.
+    /// </summary>
+    /// <param name="elapsed">Duration to format.</param>
+    /// <returns>A formatted duration string without excessive fractional digits.</returns>
+    internal static string FormatElapsed(TimeSpan elapsed)
+    {
+        return elapsed.TotalDays >= 1
+            ? elapsed.ToString(@"d\.hh\:mm\:ss\.ff")
+            : elapsed.ToString(@"hh\:mm\:ss\.ff");
+    }
+
+    /// <summary>
+    /// Formats a summary line reporting total bytes processed, average throughput, and file rate.
+    /// </summary>
+    /// <param name="totalBytes">Total bytes successfully hashed.</param>
+    /// <param name="fileCount">Total files or pairs processed during the hashing phase.</param>
+    /// <param name="elapsed">Elapsed duration of the hashing phase.</param>
+    /// <returns>A formatted throughput summary string for the status log.</returns>
+    private static string FormatThroughputSummary(long totalBytes, int fileCount, TimeSpan elapsed)
+    {
+        double seconds = Math.Max(0.001, elapsed.TotalSeconds);
+        double bytesPerSec = totalBytes / seconds;
+        double filesPerSec = fileCount / seconds;
+        return $"Total data hashed: {FormatFileSize(totalBytes)} | Average speed: {FormatFileSize((long)Math.Round(bytesPerSec))}/s ({filesPerSec:F1} files/s)";
     }
 
     internal static string FormatTimeSpan(TimeSpan t)
@@ -2209,20 +3079,28 @@ public partial class MainWindow : Window
                 CreateUITreeNode(dataNode, null, uiTreeRoots, uiNodes);
             }
             SelectedItemsTreeView.ItemsSource = uiTreeRoots;
-            foreach (var uiNode in uiNodes.Values.OrderByDescending(n => n.FullPath.Length))
+            IsProgrammaticallyUpdatingTree = true;
+            try
             {
-                if (_explicitlySelectedPaths.Contains(uiNode.FullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)))
+                foreach (var uiNode in uiNodes.Values.OrderByDescending(n => n.FullPath.Length))
                 {
-                    if (uiNode.IsChecked != true)
+                    if (_explicitlySelectedPaths.Contains(uiNode.FullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)))
                     {
-                        uiNode.IsChecked = true;
+                        if (uiNode.IsChecked != true)
+                        {
+                            uiNode.IsChecked = true;
+                        }
                     }
                 }
-            }
 
-            foreach (var rootItem in uiTreeRoots)
+                foreach (var rootItem in uiTreeRoots)
+                {
+                    UpdateChildrenAndParentCheckStates(rootItem);
+                }
+            }
+            finally
             {
-                UpdateChildrenAndParentCheckStates(rootItem);
+                IsProgrammaticallyUpdatingTree = false;
             }
 
             if (!_isInitialLoadComplete)
@@ -2230,6 +3108,8 @@ public partial class MainWindow : Window
                 LogMessage("Initial paths have been pre-selected. Ready.");
                 _isInitialLoadComplete = true;
             }
+
+            ScheduleExistingShaCountRefresh();
         }
         catch (Exception ex)
         {
@@ -2448,6 +3328,64 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             LogMessage($"Failed to copy selected log messages to clipboard: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Resolves the initial directory for log/report save dialogs: reuses <paramref name="lastUsedDirectory"/>
+    /// when it still exists, otherwise defaults to the user's Documents folder.
+    /// </summary>
+    /// <param name="lastUsedDirectory">Previously chosen save directory, if any.</param>
+    /// <returns>An existing directory path suitable for <see cref="Microsoft.Win32.SaveFileDialog"/>.</returns>
+    internal static string GetDefaultLogDirectory(string? lastUsedDirectory)
+    {
+        return !string.IsNullOrWhiteSpace(lastUsedDirectory) && Directory.Exists(lastUsedDirectory)
+            ? lastUsedDirectory
+            : Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+    }
+
+    /// <summary>
+    /// Formats a filename-safe timestamp such as <c>2026-12-27 at 10.49.18am</c>.
+    /// </summary>
+    /// <param name="timestamp">Local timestamp to format.</param>
+    /// <returns>The formatted timestamp string without Windows-disallowed characters.</returns>
+    internal static string FormatFileTimestamp(DateTime timestamp)
+    {
+        return timestamp.ToString("yyyy-MM-dd 'at' hh.mm.sstt", CultureInfo.InvariantCulture).ToLowerInvariant();
+    }
+
+    private void SaveSessionLog_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = "Save Session Log",
+            Filter = "Text files (*.txt)|*.txt|All files (*.*)|*.*",
+            DefaultExt = ".txt",
+            InitialDirectory = GetDefaultLogDirectory(_lastSavedLogDirectory),
+            FileName = $"ShaUtils session log {FormatFileTimestamp(DateTime.Now)}.txt"
+        };
+
+        if (dialog.ShowDialog(this) != true)
+        {
+            return;
+        }
+
+        StringBuilder logContent = new();
+        foreach (var item in StatusLogListBox.Items)
+        {
+            logContent.AppendLine(GetLogItemText(item));
+        }
+
+        try
+        {
+            File.WriteAllText(dialog.FileName, logContent.ToString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            _lastSavedLogDirectory = Path.GetDirectoryName(dialog.FileName);
+            LogMessage($"Session log saved to: {dialog.FileName}");
+        }
+        catch (Exception ex)
+        {
+            LogMessage($"Failed to save session log: {ex.Message}");
+            ThemedMessageBox.Show(this, $"Failed to save session log: {ex.Message}", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 
@@ -2991,10 +3929,89 @@ public partial class MainWindow : Window
         }
     }
 
-    private void UpdateStartMenuVersion()
+    /// <summary>
+    /// Returns the 4-part version of the currently running ShaUtils executable, if available.
+    /// </summary>
+    /// <returns>The parsed <see cref="Version"/> or <see langword="null"/> if unavailable.</returns>
+    private static Version? GetCurrentAppVersion()
     {
+        return typeof(MainWindow).Assembly.GetName().Version
+            ?? TryGetExecutableVersion(Environment.ProcessPath);
+    }
+
+    /// <summary>
+    /// Reads and parses the PE file version metadata of the executable at <paramref name="exePath"/>.
+    /// </summary>
+    /// <param name="exePath">Full path to the executable file to inspect.</param>
+    /// <returns>The parsed <see cref="Version"/> or <see langword="null"/> if missing or unreadable.</returns>
+    private static Version? TryGetExecutableVersion(string? exePath)
+    {
+        if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
+        {
+            return null;
+        }
+
+        try
+        {
+            string? fileVersion = FileVersionInfo.GetVersionInfo(exePath).FileVersion;
+            return Version.TryParse(fileVersion, out Version? parsed) ? parsed : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Checks off the UI thread whether a Start Menu installation exists with an older version than
+    /// the currently running executable, and prompts the user to update if so.
+    /// </summary>
+    private async Task CheckForNewerStartMenuUpdateAsync()
+    {
+        (bool shouldPrompt, Version? runningVersion, Version? installedVersion) = await Task.Run(() =>
+        {
+            try
+            {
+                string shortcutPath = GetShortcutPath();
+                string installedExe = GetInstalledExePath();
+                if (!File.Exists(shortcutPath) || !File.Exists(installedExe) || IsRunningFromInstalledPath())
+                {
+                    return (false, null, null);
+                }
+
+                Version? current = GetCurrentAppVersion();
+                Version? installed = TryGetExecutableVersion(installedExe);
+                return current != null && installed != null && current > installed
+                    ? (true, current, installed)
+                    : (false, current, installed);
+            }
+            catch
+            {
+                return (false, null, null);
+            }
+        });
+
+        if (shouldPrompt)
+        {
+            UpdateStartMenuVersion(isStartupPrompt: true, runningVersion, installedVersion);
+        }
+    }
+
+    /// <summary>
+    /// Prompts the user to replace the installed Start Menu copy with the currently running executable,
+    /// optionally backing up the previous version to Downloads, and reports the result in a single dialog.
+    /// </summary>
+    /// <param name="isStartupPrompt"><see langword="true"/> when launched automatically at startup for a newer build; <see langword="false"/> for the manual menu action.</param>
+    /// <param name="runningVersion">Version of the currently running executable, if already resolved.</param>
+    /// <param name="installedVersion">Version of the existing Start Menu executable, if already resolved.</param>
+    private void UpdateStartMenuVersion(bool isStartupPrompt = false, Version? runningVersion = null, Version? installedVersion = null)
+    {
+        string installedExe = GetInstalledExePath();
+        runningVersion ??= GetCurrentAppVersion();
+        installedVersion ??= TryGetExecutableVersion(installedExe);
+
         var dialog = new StartMenuDialog { Owner = this };
-        dialog.ConfigureForUpdate();
+        dialog.ConfigureForUpdate(runningVersion, installedVersion, isStartupPrompt);
         if (dialog.ShowDialog() != true)
         {
             return;
@@ -3011,14 +4028,13 @@ public partial class MainWindow : Window
                 return;
             }
 
-            string installedExe = GetInstalledExePath();
             string installedDir = Path.GetDirectoryName(installedExe)!;
 
             // 1. Optionally back up the previous Start Menu version to Downloads before overwriting.
+            string? backupPath = null;
             if (dialog.MoveToDownloadsChecked && File.Exists(installedExe))
             {
-                string backupPath = SaveCopyToDownloads(installedExe);
-                ThemedMessageBox.Show($"A copy of the previous Start Menu version has been saved to:\n{backupPath}", "Saved Copy", MessageBoxButton.OK, MessageBoxImage.Information);
+                backupPath = SaveCopyToDownloads(installedExe);
             }
 
             // 2. Replace the installed executable and refresh the Start Menu shortcut.
@@ -3030,8 +4046,24 @@ public partial class MainWindow : Window
             File.Copy(currentExe, installedExe, overwrite: true);
             CreateShortcut(installedExe, GetShortcutPath());
 
-            ThemedMessageBox.Show("Start Menu version has been updated!", "Success", MessageBoxButton.OK, MessageBoxImage.Information);
-            LogMessage("[Start Menu] Installed version updated successfully.", "LogSuccessBrush", bold: true);
+            // 3. Report update success and any backup path in a single combined dialog.
+            string completionMessage = runningVersion != null
+                ? $"Start Menu version has been updated to v{runningVersion}!"
+                : "Start Menu version has been updated!";
+            if (backupPath != null)
+            {
+                completionMessage += "\n\n" + (installedVersion != null
+                    ? $"A copy of the previous version (v{installedVersion}) was saved to:\n{backupPath}"
+                    : $"A copy of the previous version was saved to:\n{backupPath}");
+            }
+
+            ThemedMessageBox.Show(this, completionMessage, "Start Menu Updated", MessageBoxButton.OK, MessageBoxImage.Information);
+            LogMessage(
+                runningVersion != null
+                    ? $"[Start Menu] Installed version updated successfully to v{runningVersion}."
+                    : "[Start Menu] Installed version updated successfully.",
+                "LogSuccessBrush",
+                bold: true);
             InitializeStartMenuButton();
         }
         catch (Exception ex)

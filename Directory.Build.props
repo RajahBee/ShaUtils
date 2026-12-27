@@ -1,6 +1,6 @@
 <Project>
   <PropertyGroup>
-    <AppVersion>2.1.0</AppVersion>
+    <AppVersion>2.2.0</AppVersion>
     <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
     <AnalysisLevel>latest-recommended</AnalysisLevel>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>

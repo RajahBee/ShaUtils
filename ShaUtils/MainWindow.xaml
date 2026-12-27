@@ -42,7 +42,7 @@
                 </ComboBox>
             </StackPanel>
             
-            <TextBlock Grid.Column="1" Text="ShaUtils: .sha256 files made simple."
+            <TextBlock Grid.Column="1" Text="ShaUtils: A toolkit for .sha256 hash files"
                        HorizontalAlignment="Center" FontSize="24"/>
             
             <ComboBox x:Name="StartMenuComboBox" Grid.Column="2" Width="150"
@@ -71,12 +71,21 @@
             <!-- Left Column: Create/Update and Actions -->
             <StackPanel Grid.Column="0" Margin="5">
                 <Button x:Name="CreateButton" Content="Create/Update .SHA256 files for selected items" Padding="10" Click="CreateButton_Click"/>
+                <CheckBox x:Name="SkipExistingShaEntriesCheckBox"
+                          Content="Skip files that already have a .sha256 entry (resume / add new)"
+                          IsChecked="False" Margin="0,10,0,0">
+                    <CheckBox.ToolTip>
+                        <TextBlock TextWrapping="Wrap" MaxWidth="340">
+                            Skips hashing any file that already has an entry in its folder's .sha256 file.&#x0a;Useful for resuming an interrupted run or adding new files to an archive without re-hashing existing files.&#x0a;Leave unchecked to re-hash and update all selected files.
+                        </TextBlock>
+                    </CheckBox.ToolTip>
+                </CheckBox>
                 <ComboBox x:Name="NewFileActionComboBox" Margin="0,10,0,0">
                     <ComboBoxItem IsSelected="True">Make new/updated .SHA256 files HIDDEN</ComboBoxItem>
                     <ComboBoxItem>Make new/updated .SHA256 files VISIBLE</ComboBoxItem>
                 </ComboBox>
                 <ComboBox x:Name="ExistingShaFileActionsComboBox" Margin="0,10,0,0" SelectionChanged="ExistingShaFileActionsComboBox_SelectionChanged">
-                    <ComboBoxItem>Existing .SHA256 files (in selection area) actions:</ComboBoxItem>
+                    <ComboBoxItem x:Name="ExistingShaActionsHeaderItem">Existing .sha256 actions (none selected):</ComboBoxItem>
                     <ComboBoxItem>Make existing .SHA256 files HIDDEN</ComboBoxItem>
                     <ComboBoxItem>Make existing .SHA256 files VISIBLE</ComboBoxItem>
                     <ComboBoxItem>DELETE all existing .SHA256 files</ComboBoxItem>
@@ -106,16 +115,30 @@
         <!-- Row 3: Drive Select & Status Log -->
         <Grid Grid.Row="3" Margin="0,5">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="1*"/>
-                <ColumnDefinition Width="7*"/>
+                <ColumnDefinition Width="175"/>
+                <ColumnDefinition Width="*"/>
             </Grid.ColumnDefinitions>
 
             <GroupBox Grid.Column="0" Header="Select Drive" Margin="0,0,5,0">
                 <StackPanel>
-                    <ComboBox x:Name="DriveSelectComboBox" VerticalAlignment="Top" Margin="5"/>
+                    <ComboBox x:Name="DriveSelectComboBox" VerticalAlignment="Top" Margin="5,5,5,5"/>
 
-                    <TextBlock Text="Threads" Margin="5,10,5,0" FontWeight="SemiBold"/>
-                    <ComboBox x:Name="ThreadCountComboBox" VerticalAlignment="Top" Margin="5,3,5,5"/>
+                    <Grid Margin="5,2,5,5">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="Threads:" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        <ComboBox x:Name="ThreadCountComboBox" Grid.Column="1" Width="56" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                    </Grid>
+
+                    <Button x:Name="BenchmarkButton" Content="Benchmark" Padding="6,3" Margin="5,2,5,5" Click="BenchmarkButton_Click">
+                        <Button.ToolTip>
+                            <TextBlock TextWrapping="Wrap" MaxWidth="340">
+                                Benchmarks the selected drive to find the best thread count for SHA-256 hashing.&#x0a;• Read-only: reads existing files on the drive (nothing is written or modified).&#x0a;• Bypasses the Windows RAM cache so speeds reflect actual drive performance.&#x0a;• Tests increasing thread counts and stops early once speed slows down or levels off.&#x0a;• Automatically updates and remembers the optimal thread count for this drive.
+                            </TextBlock>
+                        </Button.ToolTip>
+                    </Button>
                 </StackPanel>
             </GroupBox>
 
@@ -126,6 +149,7 @@
                         <ContextMenu>
                             <MenuItem Header="Copy All to Clipboard" Click="CopyAllToClipboard_Click"/>
                             <MenuItem Header="Copy Selected Row(s) to Clipboard" Click="CopySelectedRowsToClipboard_Click"/>
+                            <MenuItem Header="Save Session Log..." Click="SaveSessionLog_Click"/>
                             <MenuItem Header="Clear Status Log" Click="ClearStatusLog_Click"/>
                         </ContextMenu>
                     </ListBox.ContextMenu>

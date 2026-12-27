@@ -1,0 +1,65 @@
+<Window x:Class="ShaUtils.CancelOperationDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Cancel Operation" Width="520" MinWidth="460"
+        SizeToContent="Height"
+        WindowStartupLocation="CenterOwner"
+        ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        Background="{DynamicResource WindowBackgroundBrush}"
+        Foreground="{DynamicResource PrimaryTextBrush}">
+    <Grid Margin="18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <!-- 0: Header -->
+            <RowDefinition Height="Auto"/>
+            <!-- 1: Live status summary -->
+            <RowDefinition Height="Auto"/>
+            <!-- 2: Stop mode options -->
+            <RowDefinition Height="Auto"/>
+            <!-- 3: Optional .sha256 save/discard option -->
+            <RowDefinition Height="Auto"/>
+            <!-- 4: Action buttons -->
+        </Grid.RowDefinitions>
+
+        <TextBlock x:Name="HeaderTextBlock" Grid.Row="0" Text="Cancel Operation?"
+                   FontWeight="Bold" FontSize="15" Margin="0,0,0,6"/>
+
+        <TextBlock x:Name="StatusSummaryTextBlock" Grid.Row="1" Text=""
+                   TextWrapping="Wrap" FontSize="12.5"
+                   Foreground="{DynamicResource SecondaryTextBrush}" Margin="0,0,0,12"/>
+
+        <GroupBox Grid.Row="2" Header="How would you like to stop?" Padding="10,8" Margin="0,0,0,10">
+            <StackPanel Orientation="Vertical">
+                <RadioButton x:Name="RbFinishActive" GroupName="StopMode" IsChecked="True" Margin="0,2,0,1"
+                             Content="Finish active file(s), then stop (Recommended)"/>
+                <TextBlock Margin="20,0,0,8" FontSize="11.5" TextWrapping="Wrap"
+                           Foreground="{DynamicResource SecondaryTextBrush}"
+                           Text="Lets the file(s) currently hashing complete cleanly before stopping."/>
+
+                <RadioButton x:Name="RbAbortImmediately" GroupName="StopMode" Margin="0,2,0,1"
+                             Content="Abort immediately"/>
+                <TextBlock Margin="20,0,0,2" FontSize="11.5" TextWrapping="Wrap"
+                           Foreground="{DynamicResource SecondaryTextBrush}"
+                           Text="Interrupts active file(s) right away without waiting for large files."/>
+            </StackPanel>
+        </GroupBox>
+
+        <GroupBox x:Name="SaveOptionsGroupBox" Grid.Row="3" Header=".sha256 file progress" Padding="10,8" Margin="0,0,0,14">
+            <StackPanel Orientation="Vertical">
+                <CheckBox x:Name="SaveCompletedHashesCheckBox" IsChecked="True" Margin="0,2,0,2"
+                          Content="Save completed hashes to .sha256 files"/>
+                <TextBlock x:Name="SaveOptionSubtextTextBlock" Margin="20,0,0,2" FontSize="11.5" TextWrapping="Wrap"
+                           Foreground="{DynamicResource SecondaryTextBrush}"
+                           Text="Uncheck to discard all progress from this run, deleting any newly created .sha256 files and restoring any pre-existing .sha256 files that were updated."/>
+            </StackPanel>
+        </GroupBox>
+
+        <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button x:Name="StopOperationButton" Content="Stop Operation" Width="120" Padding="5"
+                    IsDefault="True" Click="StopOperationButton_Click" Margin="0,0,10,0"/>
+            <Button x:Name="KeepRunningButton" Content="Keep Running" Width="110" Padding="5"
+                    IsCancel="True" Click="KeepRunningButton_Click"/>
+        </StackPanel>
+    </Grid>
+</Window>
