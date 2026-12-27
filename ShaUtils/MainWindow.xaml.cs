@@ -224,14 +224,6 @@ public class FileSystemItem : DependencyObject
     }
 }
 
-public class Sha256Entry(string hash, string fileName)
-{
-    public string Hash { get; set; } = hash; public string FileName { get; set; } = fileName;
-
-    public override string ToString() => $"{Hash} {FileName}";
-}
-
-
 public partial class MainWindow : Window
 {
     public static bool IsProgrammaticallyUpdatingTree { get; set; }
@@ -2532,58 +2524,36 @@ public partial class MainWindow : Window
         });
     }
 
+    /// <summary>
+    /// Reads checksum entries from a <c>.sha256</c> manifest file via <see cref="Sha256Manifest.ReadFile"/>,
+    /// logging any I/O errors to the status log.
+    /// </summary>
+    /// <param name="sha256FilePath">Full path to the <c>.sha256</c> manifest file.</param>
+    /// <returns>A case-insensitive dictionary of parsed entries keyed by normalized file name.</returns>
     private Dictionary<string, Sha256Entry> ReadSha256File(string sha256FilePath)
     {
-        var entries = new Dictionary<string, Sha256Entry>(StringComparer.OrdinalIgnoreCase);
-        if (!File.Exists(sha256FilePath))
-        {
-            return entries;
-        }
-
         try
         {
-            foreach (string line in File.ReadLines(sha256FilePath))
-            {
-                string trimmedLine = line.Trim();
-                if (string.IsNullOrWhiteSpace(trimmedLine))
-                {
-                    continue;
-                }
-
-                int firstSpaceIndex = trimmedLine.IndexOf(' ');
-                if (firstSpaceIndex > 0 && trimmedLine.Length > firstSpaceIndex + 1)
-                {
-                    string hash = trimmedLine[..firstSpaceIndex].Trim();
-                    string fileName = trimmedLine[(firstSpaceIndex + 1)..].Trim();
-                    if (!string.IsNullOrEmpty(hash) && !string.IsNullOrEmpty(fileName))
-                    {
-                        entries[fileName] = new Sha256Entry(hash, fileName);
-                    }
-                }
-            }
+            return Sha256Manifest.ReadFile(sha256FilePath);
         }
         catch (Exception ex)
         {
             LogMessage($"Error reading .sha256 file '{sha256FilePath}': {ex.Message}");
+            return new Dictionary<string, Sha256Entry>(StringComparer.OrdinalIgnoreCase);
         }
-        return entries;
     }
 
+    /// <summary>
+    /// Writes checksum entries to a <c>.sha256</c> manifest file in GNU binary-mode UTF-8 (no BOM, LF endings)
+    /// via <see cref="Sha256Manifest.WriteFile"/>, logging any I/O errors to the status log.
+    /// </summary>
+    /// <param name="sha256FilePath">Destination path for the <c>.sha256</c> manifest file.</param>
+    /// <param name="entries">Checksum entries to write.</param>
     private void WriteSha256File(string sha256FilePath, List<Sha256Entry> entries)
     {
         try
         {
-            var sortedEntries = entries.OrderBy(e => e.FileName, StringComparer.OrdinalIgnoreCase).ToList();
-            StringBuilder sb = new();
-            foreach (var entry in sortedEntries)
-            {
-                sb.AppendLine(entry.ToString());
-            }
-            if (sb.Length > 0 && (sb.Length >= Environment.NewLine.Length))
-            {
-                sb.Length -= Environment.NewLine.Length;
-            }
-            File.WriteAllText(sha256FilePath, sb.ToString());
+            Sha256Manifest.WriteFile(sha256FilePath, entries);
         }
         catch (Exception ex)
         {
