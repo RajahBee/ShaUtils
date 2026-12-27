@@ -51,7 +51,7 @@
                           Content="Save completed hashes to .sha256 files"/>
                 <TextBlock x:Name="SaveOptionSubtextTextBlock" Margin="20,0,0,2" FontSize="11.5" TextWrapping="Wrap"
                            Foreground="{DynamicResource SecondaryTextBrush}"
-                           Text="Uncheck to discard all progress from this run, deleting any newly created .sha256 files and restoring any pre-existing .sha256 files that were updated."/>
+                           Text="Uncheck to discard all progress from this run, deleting any newly created .sha256 files and restoring any pre-existing .sha256 files that were updated. Only .sha256 files will be affected; no other files will be touched."/>
             </StackPanel>
         </GroupBox>
 

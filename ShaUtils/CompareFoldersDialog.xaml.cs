@@ -85,7 +85,7 @@ public partial class CompareFoldersDialog : Window
                 // Require explicit confirmation before proceeding with a destructive .sha256 cleanup across both folders.
                 var confirm = ThemedMessageBox.Show(
                     this,
-                    "This will permanently delete all existing .sha256 files found in both selected folders before running the comparison.\n\nAre you sure you want to continue?",
+                    "This will permanently delete all existing .sha256 files found in both selected folders before running the comparison.\n\nOnly .sha256 files will be deleted; no other files will be affected.\n\nAre you sure you want to continue?",
                     "Confirm Delete Existing .sha256 Files",
                     MessageBoxButton.OKCancel,
                     MessageBoxImage.Warning,

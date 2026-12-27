@@ -39,12 +39,28 @@ public static class Crc64
         return ~crc;
     }
 
-    public static async Task<ulong> CalculateAsync(string filePath, CancellationToken token, IProgress<ProgressReport>? progress = null, int slotIndex = -1)
+    /// <summary>
+    /// Asynchronously computes the ECMA-182 CRC-64 checksum of a file, optionally reporting
+    /// per-slot progress updates and incremental byte deltas roughly every 250 ms.
+    /// </summary>
+    /// <param name="filePath">Full path to the file to checksum.</param>
+    /// <param name="token">Cancellation token used to abort reading.</param>
+    /// <param name="progress">Optional progress sink for per-worker slot updates.</param>
+    /// <param name="slotIndex">Worker slot index associated with <paramref name="progress"/>; negative to skip slot updates.</param>
+    /// <param name="onBytesRead">Optional callback receiving incremental bytes read since the previous invocation.</param>
+    /// <returns>The computed 64-bit CRC value.</returns>
+    public static async Task<ulong> CalculateAsync(
+        string filePath,
+        CancellationToken token,
+        IProgress<ProgressReport>? progress = null,
+        int slotIndex = -1,
+        Action<long>? onBytesRead = null)
     {
         const int bufferSize = 1024 * 64; // 64KB buffer
         var buffer = new byte[bufferSize];
         ulong crc = 0;
         long totalBytesRead = 0;
+        long reportedBytes = 0;
         var stopwatch = new Stopwatch();
         var lastReportTime = DateTime.MinValue;
 
@@ -53,37 +69,60 @@ public static class Crc64
 
         int bytesRead;
         stopwatch.Start();
-        while ((bytesRead = await stream.ReadAsync(buffer, token)) > 0)
+        try
         {
-            crc = Calculate(buffer, 0, bytesRead, crc);
-            totalBytesRead += bytesRead;
-
-            if (progress != null && slotIndex >= 0 && (DateTime.UtcNow - lastReportTime > TimeSpan.FromMilliseconds(250)))
+            while ((bytesRead = await stream.ReadAsync(buffer, token)) > 0)
             {
-                var elapsedSeconds = stopwatch.Elapsed.TotalSeconds;
-                if (elapsedSeconds > 0)
-                {
-                    var speed = (long)(totalBytesRead / elapsedSeconds);
-                    var remainingBytes = fileLength - totalBytesRead;
-                    var estimatedSecondsRemaining = speed > 0 ? (double)remainingBytes / speed : 0;
-                    var percentage = (int)((double)totalBytesRead / fileLength * 100);
+                crc = Calculate(buffer, 0, bytesRead, crc);
+                totalBytesRead += bytesRead;
 
-                    string statusText = $"{MainWindow.FormatFileSize(speed)}/s";
-                    if (estimatedSecondsRemaining > 3)
+                if (DateTime.UtcNow - lastReportTime > TimeSpan.FromMilliseconds(250))
+                {
+                    long delta = totalBytesRead - reportedBytes;
+                    if (delta > 0)
                     {
-                        statusText += $" {MainWindow.FormatTimeSpan(TimeSpan.FromSeconds(estimatedSecondsRemaining))}";
+                        reportedBytes = totalBytesRead;
+                        onBytesRead?.Invoke(delta);
                     }
 
-                    progress.Report(new ProgressReport
+                    if (progress != null && slotIndex >= 0)
                     {
-                        Type = ProgressReport.ReportType.SlotUpdate,
-                        UpdateType = ProgressReport.SlotUpdateType.InProgress,
-                        SlotIndex = slotIndex,
-                        ProgressPercentage = percentage,
-                        StatusText = statusText
-                    });
+                        var elapsedSeconds = stopwatch.Elapsed.TotalSeconds;
+                        if (elapsedSeconds > 0)
+                        {
+                            var speed = (long)(totalBytesRead / elapsedSeconds);
+                            var remainingBytes = fileLength - totalBytesRead;
+                            var estimatedSecondsRemaining = speed > 0 ? (double)remainingBytes / speed : 0;
+                            var percentage = (int)((double)totalBytesRead / fileLength * 100);
+
+                            string statusText = $"{MainWindow.FormatFileSize(speed)}/s";
+                            if (estimatedSecondsRemaining > 3)
+                            {
+                                statusText += $" {MainWindow.FormatTimeSpan(TimeSpan.FromSeconds(estimatedSecondsRemaining))}";
+                            }
+
+                            progress.Report(new ProgressReport
+                            {
+                                Type = ProgressReport.ReportType.SlotUpdate,
+                                UpdateType = ProgressReport.SlotUpdateType.InProgress,
+                                SlotIndex = slotIndex,
+                                ProgressPercentage = percentage,
+                                StatusText = statusText
+                            });
+                        }
+                    }
+
                     lastReportTime = DateTime.UtcNow;
                 }
+            }
+        }
+        finally
+        {
+            // Flush trailing bytes for short files (<250 ms), final chunks, or partial reads before exit.
+            long remainingDelta = totalBytesRead - reportedBytes;
+            if (remainingDelta > 0)
+            {
+                onBytesRead?.Invoke(remainingDelta);
             }
         }
 

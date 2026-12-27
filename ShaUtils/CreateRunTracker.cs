@@ -29,6 +29,7 @@ public sealed class CreateRunTracker
     private bool _suppressFlushing;
     private int _completedFolderCount;
     private int _flushedFolderCount;
+    private int _createdNewManifestCount;
     private int _totalCompletedFiles;
 
     /// <summary>
@@ -58,6 +59,9 @@ public sealed class CreateRunTracker
 
     /// <summary>Gets the number of folders whose <c>.sha256</c> manifest has been written to disk during this run.</summary>
     public int FlushedFolderCount => Volatile.Read(ref _flushedFolderCount);
+
+    /// <summary>Gets the number of brand-new <c>.sha256</c> manifest files created on disk during this run (excluding updates to pre-existing manifests).</summary>
+    public int CreatedNewManifestCount => Volatile.Read(ref _createdNewManifestCount);
 
     /// <summary>Gets the total number of files successfully hashed and recorded in this run.</summary>
     public int TotalCompletedFiles => Volatile.Read(ref _totalCompletedFiles);
@@ -214,6 +218,7 @@ public sealed class CreateRunTracker
             }
 
             _flushedFolderCount = 0;
+            _createdNewManifestCount = 0;
         }
 
         return (deletedCount, restoredCount);
@@ -281,6 +286,10 @@ public sealed class CreateRunTracker
 
             dirState.Flushed = true;
             _flushedFolderCount++;
+            if (!dirState.HadPreExistingManifest)
+            {
+                _createdNewManifestCount++;
+            }
         }
         catch (Exception ex)
         {

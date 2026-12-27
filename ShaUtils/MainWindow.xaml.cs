@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.IO.Enumeration;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
@@ -89,6 +90,7 @@ public class ProgressReport
 
     // For OverallFileCompleted
     public int OverallProgress { get; set; }
+    public long OverallBytesProcessed { get; set; }
 
     // For SlotUpdate
     public SlotUpdateType UpdateType { get; set; }
@@ -108,6 +110,7 @@ public class FileSystemNodeData
     public string Name { get; set; } = string.Empty;
     public string FullPath { get; set; } = string.Empty;
     public bool IsDirectory { get; set; }
+    public long FileSize { get; set; }
     public bool IsExplicitlySelected { get; set; }
     public bool ShouldBeExpanded { get; set; }
     public List<FileSystemNodeData> ChildrenData { get; set; } = [];
@@ -119,6 +122,7 @@ public class FileSystemItem : DependencyObject
     public string FullPath { get; set; } = string.Empty;
     public ObservableCollection<FileSystemItem> Children { get; set; }
     public bool IsDirectory { get; set; }
+    public long FileSize { get; set; }
     public bool HasDummyChild { get; set; }
 
     public bool? IsChecked { get => (bool?)GetValue(IsCheckedProperty); set => SetValue(IsCheckedProperty, value); }
@@ -280,9 +284,10 @@ public partial class MainWindow : Window
     private CancellationTokenSource? _cancellationTokenSource;
     private CancellationTokenSource? _forceCancellationTokenSource;
     private enum CancellationState { NotCancelled, GracefulCancelRequested, ForcedCancelRequested }
-    private enum ActiveOperationKind { None, CreateUpdate, Verify, CompareFolders, CompareFoldersWithShaWrite, ExistingShaActions, Benchmark }
+    private enum ActiveOperationKind { None, CreateUpdate, Verify, CompareFolders, CompareFoldersWithShaWrite, ExistingShaActions, CountEntries, Benchmark }
     private CancellationState _cancellationState = CancellationState.NotCancelled;
     private ActiveOperationKind _activeOperation = ActiveOperationKind.None;
+    private bool _isPreHashingPhase;
     private ManualResetEventSlim? _pauseGate;
     private int _activeWorkerCount;
     private bool _saveProgressOnCancel = true;
@@ -295,6 +300,7 @@ public partial class MainWindow : Window
     private string? _lastSavedLogDirectory;
     private static readonly long LargeFileThreshold = 20 * 1024 * 1024; // 20 MB
     private static readonly long UiProgressThrottleTicks = Stopwatch.Frequency / 20; // 50 ms (~20 updates/sec)
+    private static readonly long OverallByteProgressThrottleTicks = Stopwatch.Frequency / 4; // 250 ms (~4 updates/sec)
 
     /// <summary>
     /// Thread-safe throttle check that allows at most one UI update per <see cref="UiProgressThrottleTicks"/> window.
@@ -303,10 +309,96 @@ public partial class MainWindow : Window
     /// <returns><see langword="true"/> if this caller won the right to emit the next update; otherwise, <see langword="false"/>.</returns>
     private static bool TryConsumeThrottleWindow(ref long lastTicks)
     {
+        return TryConsumeThrottleWindow(ref lastTicks, UiProgressThrottleTicks);
+    }
+
+    /// <summary>
+    /// Thread-safe throttle check that allows at most one UI update per <paramref name="intervalTicks"/> window.
+    /// </summary>
+    /// <param name="lastTicks">Shared <see cref="Stopwatch"/> timestamp of the last emitted UI update.</param>
+    /// <param name="intervalTicks">Minimum elapsed <see cref="Stopwatch"/> ticks required between updates.</param>
+    /// <returns><see langword="true"/> if this caller won the right to emit the next update; otherwise, <see langword="false"/>.</returns>
+    private static bool TryConsumeThrottleWindow(ref long lastTicks, long intervalTicks)
+    {
         long now = Stopwatch.GetTimestamp();
         long last = Interlocked.Read(ref lastTicks);
-        return now - last >= UiProgressThrottleTicks &&
+        return now - last >= intervalTicks &&
                Interlocked.CompareExchange(ref lastTicks, now, last) == last;
+    }
+
+    /// <summary>
+    /// Switches <see cref="OverallProgressBar"/> into indeterminate marquee mode and displays
+    /// <paramref name="message"/> for discovery phases whose total count is not yet known.
+    /// </summary>
+    /// <param name="message">Status label displayed over the progress bar.</param>
+    private void SetIndeterminateOverallProgress(string message)
+    {
+        OverallProgressBar.IsIndeterminate = true;
+        OverallProgressText.Text = message;
+    }
+
+    /// <summary>
+    /// Switches <see cref="OverallProgressBar"/> into determinate mode for directory-based
+    /// <c>.sha256</c> checking phases and displays <paramref name="text"/>.
+    /// </summary>
+    /// <param name="checkedDirs">Number of directories checked so far.</param>
+    /// <param name="totalDirs">Total number of unique directories scheduled to check.</param>
+    /// <param name="text">Formatted progress summary displayed over the progress bar.</param>
+    private void UpdateDirectoryCheckProgress(int checkedDirs, int totalDirs, string text)
+    {
+        OverallProgressBar.IsIndeterminate = false;
+        OverallProgressBar.Maximum = Math.Max(1, totalDirs);
+        OverallProgressBar.Value = Math.Min(checkedDirs, OverallProgressBar.Maximum);
+        OverallProgressText.Text = text;
+    }
+
+    /// <summary>
+    /// Updates <see cref="OverallProgressBar"/> and <see cref="OverallProgressText"/> on the UI thread.
+    /// When <paramref name="showByteProgress"/> is <see langword="true"/>, the bar tracks completed bytes
+    /// (falling back to item count when <paramref name="totalBytes"/> is zero) and formats both counts with
+    /// comma separators and spaced slashes.
+    /// </summary>
+    /// <param name="completedCount">Number of files, pairs, or directories completed so far.</param>
+    /// <param name="totalCount">Total number of files, pairs, or directories planned for the operation.</param>
+    /// <param name="itemUnit">Plural noun phrase describing what is counted (e.g., <c>files hashed</c>).</param>
+    /// <param name="completedBytes">Bytes processed so far across finished and in-flight reads.</param>
+    /// <param name="totalBytes">Total planned bytes for the operation.</param>
+    /// <param name="showByteProgress"><see langword="true"/> to display byte progress and drive the bar by bytes.</param>
+    private void UpdateOverallProgress(
+        int completedCount,
+        int totalCount,
+        string itemUnit,
+        long completedBytes = 0,
+        long totalBytes = 0,
+        bool showByteProgress = false)
+    {
+        OverallProgressBar.IsIndeterminate = false;
+
+        if (showByteProgress)
+        {
+            long clampedBytes = totalBytes > 0
+                ? Math.Clamp(completedBytes, 0, totalBytes)
+                : Math.Max(0, completedBytes);
+
+            if (totalBytes > 0)
+            {
+                OverallProgressBar.Maximum = totalBytes;
+                OverallProgressBar.Value = clampedBytes;
+            }
+            else
+            {
+                OverallProgressBar.Maximum = Math.Max(1, totalCount);
+                OverallProgressBar.Value = totalCount == 0 ? 1 : Math.Min(completedCount, totalCount);
+            }
+
+            OverallProgressText.Text =
+                $"{completedCount:N0} / {totalCount:N0} {itemUnit}, {FormatFileSize(clampedBytes)} / {FormatFileSize(totalBytes)} finished";
+            return;
+        }
+
+        OverallProgressBar.Maximum = Math.Max(1, totalCount);
+        OverallProgressBar.Value = totalCount == 0 ? 1 : Math.Min(completedCount, totalCount);
+        OverallProgressText.Text = $"{completedCount:N0} / {totalCount:N0} {itemUnit}";
     }
 
     /// <summary>
@@ -540,8 +632,31 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
+    /// Updates <see cref="ExistingShaActionsHeaderItem"/> on the UI thread during an active Create/Update run
+    /// using the pre-run baseline count (when known) plus newly created <c>.sha256</c> manifests.
+    /// </summary>
+    /// <param name="baselineCount">The pre-run existing manifest count, or <see langword="null"/> if the initial count had not completed.</param>
+    /// <param name="newlyCreatedCount">Number of brand-new <c>.sha256</c> files written so far during this run.</param>
+    private void UpdateLiveExistingShaHeader(int? baselineCount, int newlyCreatedCount)
+    {
+        if (baselineCount.HasValue)
+        {
+            int liveTotal = baselineCount.Value + newlyCreatedCount;
+            _lastExistingShaCount = liveTotal;
+            ExistingShaActionsHeaderItem.Content = liveTotal == 0
+                ? "Existing .sha256 actions (none found):"
+                : $"Existing .sha256 actions ({liveTotal:N0} found):";
+        }
+        else if (newlyCreatedCount > 0)
+        {
+            ExistingShaActionsHeaderItem.Content = $"Existing .sha256 actions (+{newlyCreatedCount:N0} created):";
+        }
+    }
+
+    /// <summary>
     /// Schedules a debounced, lazy background scan counting existing ShaUtils <c>.sha256</c> files
-    /// in the current selection and updates <see cref="ExistingShaActionsHeaderItem"/> at most every 500 ms.
+    /// and scanned directories in the current selection, updating <see cref="ExistingShaActionsHeaderItem"/>
+    /// at most every 500 ms.
     /// </summary>
     private async void ScheduleExistingShaCountRefresh()
     {
@@ -561,11 +676,13 @@ public partial class MainWindow : Window
         _shaCountCts = cts;
         CancellationToken token = cts.Token;
 
-        IProgress<int> progress = new Progress<int>(count =>
+        IProgress<(int ShaCount, int ScannedDirs)> progress = new Progress<(int ShaCount, int ScannedDirs)>(update =>
         {
             if (generation == _shaCountGeneration)
             {
-                ExistingShaActionsHeaderItem.Content = $"Existing .sha256 actions (counting: {count:N0}...):";
+                string dirUnit = update.ScannedDirs == 1 ? "dir" : "dirs";
+                ExistingShaActionsHeaderItem.Content =
+                    $"Existing .sha256 actions ({update.ShaCount:N0} found, {update.ScannedDirs:N0} {dirUnit}...):";
             }
         });
 
@@ -596,24 +713,59 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>
+    /// Counts existing ShaUtils <c>.sha256</c> manifest files across the selected directories,
+    /// reporting live <c>(ShaCount, ScannedDirs)</c> progress at most every 500 ms.
+    /// </summary>
+    /// <param name="recursiveDirs">Directories to traverse recursively using a single-pass enumeration.</param>
+    /// <param name="singleDirs">Parent directories of individually checked files to probe directly.</param>
+    /// <param name="progress">Progress sink receiving throttled counts of matched manifest files and scanned directories.</param>
+    /// <param name="token">Cancellation token used to abort the scan when the selection changes or an operation starts.</param>
+    /// <returns>The total number of matching <c>.sha256</c> manifest files discovered.</returns>
+    /// <exception cref="OperationCanceledException">Thrown when <paramref name="token"/> is canceled during traversal.</exception>
     private static int CountExistingSha256Files(
         List<string> recursiveDirs,
         List<string> singleDirs,
-        IProgress<int> progress,
+        IProgress<(int ShaCount, int ScannedDirs)> progress,
         CancellationToken token)
     {
         var visitedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         int shaCount = 0;
+        int scannedDirs = 0;
         long lastReportTicks = Stopwatch.GetTimestamp();
 
-        void CheckDirectory(string dirPath)
+        // Throttle UI updates across both folder boundaries and huge flat directory enumerations.
+        void TryReportProgress()
         {
-            string shaFileName = Path.GetPathRoot(dirPath) == dirPath
+            long now = Stopwatch.GetTimestamp();
+            if (now - lastReportTicks >= ShaCountUpdateIntervalTicks)
+            {
+                lastReportTicks = now;
+                progress.Report((shaCount, scannedDirs));
+            }
+        }
+
+        // Drive roots store ".sha256"; subdirectories store "<FolderName>.sha256".
+        static string GetExpectedShaFileName(string dirPath)
+        {
+            return Path.GetPathRoot(dirPath) == dirPath
                 ? ".sha256"
                 : Path.GetFileName(dirPath) + ".sha256";
+        }
+
+        // 1. Check parent folders of individually checked files via direct existence probe.
+        foreach (string dir in singleDirs)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!visitedDirs.Add(dir))
+            {
+                continue;
+            }
+
+            scannedDirs++;
             try
             {
-                if (File.Exists(Path.Combine(dirPath, shaFileName)))
+                if (File.Exists(Path.Combine(dir, GetExpectedShaFileName(dir))))
                 {
                     shaCount++;
                 }
@@ -623,25 +775,19 @@ public partial class MainWindow : Window
                 // Ignore inaccessible paths.
             }
 
-            long now = Stopwatch.GetTimestamp();
-            if (now - lastReportTicks >= ShaCountUpdateIntervalTicks)
-            {
-                lastReportTicks = now;
-                progress.Report(shaCount);
-            }
+            TryReportProgress();
         }
 
-        // 1. Check parent folders of individually checked files.
-        foreach (string dir in singleDirs)
+        // 2. Recursively walk checked folders with a single OS pass per directory for both manifest lookup and subfolder discovery.
+        var enumerationOptions = new EnumerationOptions
         {
-            token.ThrowIfCancellationRequested();
-            if (visitedDirs.Add(dir))
-            {
-                CheckDirectory(dir);
-            }
-        }
+            IgnoreInaccessible = true,
+            // Must include Hidden and System files because ShaUtils creates hidden .sha256 files by default.
+            AttributesToSkip = FileAttributes.None,
+            ReturnSpecialDirectories = false
+        };
+        var excludedFolderLookup = ExcludedFolderNames.GetAlternateLookup<ReadOnlySpan<char>>();
 
-        // 2. Recursively walk checked folders while respecting exclusions and reparse points.
         var queue = new Queue<string>();
         foreach (string dir in recursiveDirs)
         {
@@ -655,38 +801,72 @@ public partial class MainWindow : Window
         {
             token.ThrowIfCancellationRequested();
             string currentDir = queue.Dequeue();
-            CheckDirectory(currentDir);
+            scannedDirs++;
+
+            string shaFileName = GetExpectedShaFileName(currentDir);
+            bool foundShaInCurrentDir = false;
 
             try
             {
-                foreach (string subDir in Directory.EnumerateDirectories(currentDir))
+                // Return only non-excluded, non-reparse subdirectories to avoid allocating strings for skipped files.
+                var dirEntries = new FileSystemEnumerable<string>(
+                    currentDir,
+                    static (ref entry) => entry.ToFullPath(),
+                    enumerationOptions)
                 {
-                    token.ThrowIfCancellationRequested();
-                    string dirName = Path.GetFileName(subDir);
-                    if (ExcludedFolderNames.Contains(dirName) || !visitedDirs.Add(subDir))
+                    ShouldIncludePredicate = (ref entry) =>
                     {
-                        continue;
-                    }
+                        token.ThrowIfCancellationRequested();
 
-                    try
-                    {
-                        if ((File.GetAttributes(subDir) & FileAttributes.ReparsePoint) != 0)
+                        if (!entry.IsDirectory)
                         {
-                            continue;
+                            if (!foundShaInCurrentDir && entry.FileName.Equals(shaFileName, StringComparison.OrdinalIgnoreCase))
+                            {
+                                foundShaInCurrentDir = true;
+                                shaCount++;
+                            }
+
+                            TryReportProgress();
+                            return false;
                         }
+
+                        // Skip symlinks and junctions directly from directory entry metadata to avoid extra GetAttributes calls.
+                        if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                        {
+                            TryReportProgress();
+                            return false;
+                        }
+
+                        if (excludedFolderLookup.Contains(entry.FileName))
+                        {
+                            TryReportProgress();
+                            return false;
+                        }
+
+                        return true;
                     }
-                    catch
+                };
+
+                foreach (string subDir in dirEntries)
+                {
+                    if (visitedDirs.Add(subDir))
                     {
-                        continue;
+                        queue.Enqueue(subDir);
                     }
 
-                    queue.Enqueue(subDir);
+                    TryReportProgress();
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch
             {
                 // Skip unreadable folders without aborting the count.
             }
+
+            TryReportProgress();
         }
 
         return shaCount;
@@ -960,6 +1140,20 @@ public partial class MainWindow : Window
         });
     }
 
+    /// <summary>
+    /// Rebuilds the worker slot list to match the active thread count for the current phase.
+    /// Passing <c>0</c> clears the list during pre-hashing discovery and filter phases.
+    /// </summary>
+    /// <param name="workerCount">Number of active worker slots to display.</param>
+    private void InitializeWorkerSlots(int workerCount)
+    {
+        _workerSlots.Clear();
+        for (int i = 0; i < workerCount; i++)
+        {
+            _workerSlots.Add(new WorkerSlot { SlotId = i });
+        }
+    }
+
     private void SetUiForOperationState(bool isRunning, int workerCount = 0)
     {
         if (isRunning)
@@ -969,13 +1163,11 @@ public partial class MainWindow : Window
             ThreadCountComboBox.IsEnabled = false;
             BenchmarkButton.IsEnabled = false;
             _totalFilesProcessed = 0;
-            _workerSlots.Clear();
-            for (int i = 0; i < workerCount; i++)
-            {
-                _workerSlots.Add(new WorkerSlot { SlotId = i });
-            }
+            InitializeWorkerSlots(workerCount);
+            OverallProgressBar.IsIndeterminate = false;
+            OverallProgressBar.Maximum = 1;
             OverallProgressBar.Value = 0;
-            OverallProgressText.Text = "0/0";
+            OverallProgressText.Text = "Preparing...";
             SelectedItemsTreeView.Visibility = Visibility.Collapsed;
             ProgressViewGrid.Visibility = Visibility.Visible;
             CreateButton.IsEnabled = false;
@@ -992,6 +1184,7 @@ public partial class MainWindow : Window
             DriveSelectComboBox.IsEnabled = true;
             ThreadCountComboBox.IsEnabled = true;
             BenchmarkButton.IsEnabled = DriveSelectComboBox.SelectedItem is DriveComboBoxItem item && item.Drive.IsReady;
+            OverallProgressBar.IsIndeterminate = false;
             ProgressViewGrid.Visibility = Visibility.Collapsed;
             SelectedItemsTreeView.Visibility = Visibility.Visible;
             CreateButton.IsEnabled = true;
@@ -1023,7 +1216,12 @@ public partial class MainWindow : Window
         var stopwatch = new Stopwatch();
         var hashingStopwatch = new Stopwatch();
         long totalBytesHashed = 0;
+        int totalFilesToProcess = 0;
+        long totalBytesToProcess = 0;
+        long overallBytesProcessed = 0;
         var hashingErrorDetails = new ConcurrentBag<string>();
+        int? baselineShaCount = _lastExistingShaCount;
+        CancelExistingShaCountScan();
         bool makeHidden = NewFileActionComboBox.SelectedIndex == 0;
         bool skipExistingEntries = SkipExistingShaEntriesCheckBox.IsChecked ?? false;
         IProgress<ProgressReport> progress = new Progress<ProgressReport>(report =>
@@ -1031,8 +1229,17 @@ public partial class MainWindow : Window
             switch (report.Type)
             {
                 case ProgressReport.ReportType.OverallFileCompleted:
-                    OverallProgressBar.Value = report.OverallProgress;
-                    OverallProgressText.Text = $"{report.OverallProgress}/{OverallProgressBar.Maximum}";
+                    UpdateOverallProgress(
+                        report.OverallProgress,
+                        totalFilesToProcess,
+                        "files hashed",
+                        report.OverallBytesProcessed,
+                        totalBytesToProcess,
+                        showByteProgress: true);
+                    if (_activeCreateTracker != null)
+                    {
+                        UpdateLiveExistingShaHeader(baselineShaCount, _activeCreateTracker.CreatedNewManifestCount);
+                    }
                     break;
 
                 case ProgressReport.ReportType.SlotUpdate:
@@ -1066,85 +1273,142 @@ public partial class MainWindow : Window
         try
         {
             stopwatch.Start();
+            _isPreHashingPhase = true;
+            SetUiForOperationState(true, 0);
+            SetIndeterminateOverallProgress("Collecting files...");
             LogMessage("Collecting files for Create/Update operation...");
-            List<FileSystemItem> filesToHash;
-            using (EnterWaitCursor())
+
+            // 1. Collect checked files while showing live indeterminate discovery progress.
+            var rootItems = SelectedItemsTreeView.ItemsSource as ObservableCollection<FileSystemItem> ?? [];
+            var checkedItemsList = new List<FileSystemItem>();
+            IsProgrammaticallyUpdatingTree = true;
+            try
             {
-                var rootItems = SelectedItemsTreeView.ItemsSource as ObservableCollection<FileSystemItem> ?? [];
-                var checkedItemsList = new List<FileSystemItem>();
-                IsProgrammaticallyUpdatingTree = true;
-                try
+                await foreach (var item in GetCheckedItems(
+                    rootItems,
+                    gracefulToken,
+                    (dirs, files) => SetIndeterminateOverallProgress($"Collecting files... ({dirs:N0} dirs, {files:N0} files found)")))
                 {
-                    await foreach (var item in GetCheckedItems(rootItems, gracefulToken))
-                    {
-                        checkedItemsList.Add(item);
-                    }
+                    checkedItemsList.Add(item);
                 }
-                finally
-                {
-                    IsProgrammaticallyUpdatingTree = false;
-                }
-                gracefulToken.ThrowIfCancellationRequested();
-                var checkedFiles = checkedItemsList
-                    .Where(item => !item.IsDirectory && !item.FullPath.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase))
+            }
+            finally
+            {
+                IsProgrammaticallyUpdatingTree = false;
+            }
+            gracefulToken.ThrowIfCancellationRequested();
+
+            var checkedFiles = checkedItemsList
+                .Where(item => !item.IsDirectory && !item.FullPath.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (checkedFiles.Count == 0)
+            {
+                LogMessage("No eligible files selected for Create/Update operation.");
+                return;
+            }
+
+            // 2. Optionally filter out files that already have an entry in their folder's .sha256 manifest (parallelized by directory).
+            List<FileSystemItem> filesToHash = checkedFiles;
+            if (skipExistingEntries)
+            {
+                var dirGroups = checkedFiles
+                    .GroupBy(f => Path.GetDirectoryName(f.FullPath) ?? Path.GetPathRoot(f.FullPath)!, StringComparer.OrdinalIgnoreCase)
+                    .Select(g => (DirPath: g.Key, Files: g.ToList()))
                     .ToList();
-                if (checkedFiles.Count == 0)
-                {
-                    LogMessage("No eligible files selected for Create/Update operation.");
-                    return;
-                }
+                int totalDirs = dirGroups.Count;
+                int filterThreads = GetSelectedThreadCountClamped();
 
-                filesToHash = checkedFiles;
-                if (skipExistingEntries)
+                LogMessage($"Checking existing .sha256 entries across {checkedFiles.Count:N0} selected file(s) in {totalDirs:N0} director{(totalDirs == 1 ? "y" : "ies")}...");
+                UpdateDirectoryCheckProgress(0, totalDirs, $"Checking .sha256 files: 0 / {totalDirs:N0} directories (0 skipped, 0 to hash)");
+
+                var remainingByGroup = new List<FileSystemItem>?[totalDirs];
+                int checkedDirs = 0;
+                int skippedExistingCount = 0;
+                int remainingFileCount = 0;
+                long lastFilterReportTicks = 0;
+                IProgress<(int CheckedDirs, int Skipped, int Remaining)> filterProgress =
+                    new Progress<(int CheckedDirs, int Skipped, int Remaining)>(u =>
+                        UpdateDirectoryCheckProgress(
+                            u.CheckedDirs,
+                            totalDirs,
+                            $"Checking .sha256 files: {u.CheckedDirs:N0} / {totalDirs:N0} directories ({u.Skipped:N0} skipped, {u.Remaining:N0} to hash)"));
+
+                filesToHash = await Task.Run(() =>
                 {
-                    LogMessage($"Checking existing .sha256 entries across {checkedFiles.Count} selected file(s)...");
-                    int skippedExistingCount = 0;
-                    filesToHash = await Task.Run(() =>
-                    {
-                        var shaCache = new Dictionary<string, Dictionary<string, Sha256Entry>>(StringComparer.OrdinalIgnoreCase);
-                        var remaining = new List<FileSystemItem>();
-                        foreach (FileSystemItem fileItem in checkedFiles)
+                    Parallel.For(
+                        0,
+                        totalDirs,
+                        new ParallelOptions { MaxDegreeOfParallelism = filterThreads, CancellationToken = gracefulToken },
+                        groupIndex =>
                         {
-                            gracefulToken.ThrowIfCancellationRequested();
-                            string dirPath = Path.GetDirectoryName(fileItem.FullPath) ?? Path.GetPathRoot(fileItem.FullPath)!;
-                            if (!shaCache.TryGetValue(dirPath, out Dictionary<string, Sha256Entry>? existingEntries))
+                            var (dirPath, groupFiles) = dirGroups[groupIndex];
+                            string shaFileName = Path.GetPathRoot(dirPath) == dirPath ? ".sha256" : Path.GetFileName(dirPath) + ".sha256";
+                            string shaFilePath = Path.Combine(dirPath, shaFileName);
+                            Dictionary<string, Sha256Entry> existingEntries = ReadSha256File(shaFilePath);
+
+                            int localSkipped = 0;
+                            List<FileSystemItem>? localRemaining = null;
+                            foreach (FileSystemItem fileItem in groupFiles)
                             {
-                                string shaFileName = Path.GetPathRoot(dirPath) == dirPath ? ".sha256" : Path.GetFileName(dirPath) + ".sha256";
-                                string shaFilePath = Path.Combine(dirPath, shaFileName);
-                                existingEntries = ReadSha256File(shaFilePath);
-                                shaCache[dirPath] = existingEntries;
+                                if (existingEntries.ContainsKey(fileItem.Name))
+                                {
+                                    localSkipped++;
+                                }
+                                else
+                                {
+                                    localRemaining ??= [];
+                                    localRemaining.Add(fileItem);
+                                }
                             }
 
-                            if (existingEntries.ContainsKey(fileItem.Name))
-                            {
-                                skippedExistingCount++;
-                            }
-                            else
-                            {
-                                remaining.Add(fileItem);
-                            }
-                        }
+                            remainingByGroup[groupIndex] = localRemaining;
+                            int totalSkipped = localSkipped > 0
+                                ? Interlocked.Add(ref skippedExistingCount, localSkipped)
+                                : Volatile.Read(ref skippedExistingCount);
+                            int localRemainingCount = localRemaining?.Count ?? 0;
+                            int totalRemaining = localRemainingCount > 0
+                                ? Interlocked.Add(ref remainingFileCount, localRemainingCount)
+                                : Volatile.Read(ref remainingFileCount);
+                            int dirsDone = Interlocked.Increment(ref checkedDirs);
 
-                        return remaining;
-                    }, gracefulToken);
+                            if (dirsDone == totalDirs || TryConsumeThrottleWindow(ref lastFilterReportTicks, OverallByteProgressThrottleTicks))
+                            {
+                                filterProgress.Report((dirsDone, totalSkipped, totalRemaining));
+                            }
+                        });
 
-                    LogMessage($"Resume filter: skipped {skippedExistingCount} file(s) already in .sha256; {filesToHash.Count} file(s) remaining to hash.");
-                    if (filesToHash.Count == 0)
+                    List<FileSystemItem> remaining = new(Volatile.Read(ref remainingFileCount));
+                    foreach (List<FileSystemItem>? groupRemaining in remainingByGroup)
                     {
-                        LogMessage("All selected files already have .sha256 entries. Nothing to do.");
-                        return;
+                        if (groupRemaining != null)
+                        {
+                            remaining.AddRange(groupRemaining);
+                        }
                     }
+
+                    return remaining;
+                }, gracefulToken);
+
+                LogMessage($"Resume filter: skipped {skippedExistingCount:N0} file(s) already in .sha256; {filesToHash.Count:N0} file(s) remaining to hash.");
+                if (filesToHash.Count == 0)
+                {
+                    LogMessage("All selected files already have .sha256 entries. Nothing to do.");
+                    return;
                 }
             }
 
+            // 3. Transition into active multi-threaded hashing.
             _activeCreateTracker = new CreateRunTracker(filesToHash.Select(f => f.FullPath), makeHidden);
 
             int workerThreads = GetSelectedThreadCountClamped();
-            SetUiForOperationState(true, workerThreads);
+            _isPreHashingPhase = false;
+            InitializeWorkerSlots(workerThreads);
 
-            OverallProgressBar.Maximum = filesToHash.Count;
-            OverallProgressText.Text = $"0/{filesToHash.Count}";
-            LogMessage($"Found {filesToHash.Count} files to process. Using {workerThreads} worker threads.");
+            totalFilesToProcess = filesToHash.Count;
+            totalBytesToProcess = filesToHash.Sum(f => f.FileSize);
+
+            UpdateOverallProgress(0, totalFilesToProcess, "files hashed", 0, totalBytesToProcess, showByteProgress: true);
+            LogMessage($"Found {totalFilesToProcess:N0} files ({FormatFileSize(totalBytesToProcess)}) to process. Using {workerThreads} worker threads.");
             var fileQueue = new ConcurrentQueue<FileSystemItem>(filesToHash);
 
             var consumerTasks = new List<Task>();
@@ -1171,8 +1435,8 @@ public partial class MainWindow : Window
                             }
 
                             Interlocked.Increment(ref _activeWorkerCount);
-                            var fileInfo = new FileInfo(fileItem.FullPath);
-                            long fileSize = fileInfo.Length;
+                            long fileSize = fileItem.FileSize;
+                            long fileReportedBytes = 0;
 
                             // Throttle small-file slot updates so fast NVMe/SSD drives do not flood the WPF Dispatcher.
                             long nowTicks = Stopwatch.GetTimestamp();
@@ -1192,7 +1456,24 @@ public partial class MainWindow : Window
 
                             try
                             {
-                                string hash = await CalculateSha256(fileItem.FullPath, forceToken, slotProgress);
+                                string hash = await CalculateSha256(
+                                    fileItem.FullPath,
+                                    forceToken,
+                                    slotProgress,
+                                    delta =>
+                                    {
+                                        fileReportedBytes += delta;
+                                        long liveBytes = Interlocked.Add(ref overallBytesProcessed, delta);
+                                        if (TryConsumeThrottleWindow(ref lastOverallReportTicks, OverallByteProgressThrottleTicks))
+                                        {
+                                            progress.Report(new ProgressReport
+                                            {
+                                                Type = ProgressReport.ReportType.OverallFileCompleted,
+                                                OverallProgress = Volatile.Read(ref _totalFilesProcessed),
+                                                OverallBytesProcessed = liveBytes
+                                            });
+                                        }
+                                    });
                                 _activeCreateTracker.RecordFileHashed(fileItem.FullPath, hash, hashingErrorDetails);
                                 Interlocked.Add(ref totalBytesHashed, fileSize);
                             }
@@ -1203,11 +1484,26 @@ public partial class MainWindow : Window
                             }
                             finally
                             {
+                                // Reconcile any difference between planned size and bytes read so completed/failed files reach 100% cleanly.
+                                if (!forceToken.IsCancellationRequested)
+                                {
+                                    long deltaAdjust = fileSize - fileReportedBytes;
+                                    if (deltaAdjust != 0)
+                                    {
+                                        Interlocked.Add(ref overallBytesProcessed, deltaAdjust);
+                                    }
+                                }
+
                                 Interlocked.Decrement(ref _activeWorkerCount);
                                 int currentProgress = Interlocked.Increment(ref _totalFilesProcessed);
-                                if (currentProgress == filesToHash.Count || TryConsumeThrottleWindow(ref lastOverallReportTicks))
+                                if (currentProgress == totalFilesToProcess || TryConsumeThrottleWindow(ref lastOverallReportTicks, OverallByteProgressThrottleTicks))
                                 {
-                                    progress.Report(new ProgressReport { Type = ProgressReport.ReportType.OverallFileCompleted, OverallProgress = currentProgress });
+                                    progress.Report(new ProgressReport
+                                    {
+                                        Type = ProgressReport.ReportType.OverallFileCompleted,
+                                        OverallProgress = currentProgress,
+                                        OverallBytesProcessed = Interlocked.Read(ref overallBytesProcessed)
+                                    });
                                 }
                             }
                         }
@@ -1230,6 +1526,7 @@ public partial class MainWindow : Window
             else
             {
                 int flushedFolders = _activeCreateTracker.FlushAllPendingDirectories(hashingErrorDetails);
+                UpdateLiveExistingShaHeader(baselineShaCount, _activeCreateTracker.CreatedNewManifestCount);
                 LogMessage($"Create/Update operation complete. Files processed: {_totalFilesProcessed}, folders saved: {flushedFolders}.");
             }
 
@@ -1275,9 +1572,11 @@ public partial class MainWindow : Window
                 LogMessageBold(FormatThroughputSummary(totalBytesHashed, _totalFilesProcessed, hashingStopwatch.Elapsed));
             }
             LogMessage($"Total elapsed time: {FormatElapsed(stopwatch.Elapsed)}");
+            bool shouldRefreshShaCount = _activeCreateTracker != null || !baselineShaCount.HasValue;
             SetUiForOperationState(false);
             _cancellationState = CancellationState.NotCancelled;
             _activeOperation = ActiveOperationKind.None;
+            _isPreHashingPhase = false;
             _activeCreateTracker = null;
             _activeWorkerCount = 0;
             _saveProgressOnCancel = true;
@@ -1285,7 +1584,10 @@ public partial class MainWindow : Window
             _pauseGate = null;
             _cancellationTokenSource?.Dispose();
             _forceCancellationTokenSource?.Dispose();
-            ScheduleExistingShaCountRefresh();
+            if (shouldRefreshShaCount)
+            {
+                ScheduleExistingShaCountRefresh();
+            }
         }
     }
 
@@ -1302,13 +1604,22 @@ public partial class MainWindow : Window
         var forceToken = _forceCancellationTokenSource.Token;
         var stopwatch = new Stopwatch();
 
+        int totalFilesToProcess = 0;
+        long totalBytesToProcess = 0;
+        long overallBytesProcessed = 0;
+
         IProgress<ProgressReport> progress = new Progress<ProgressReport>(report =>
         {
             switch (report.Type)
             {
                 case ProgressReport.ReportType.OverallFileCompleted:
-                    OverallProgressBar.Value = report.OverallProgress;
-                    OverallProgressText.Text = $"{report.OverallProgress}/{OverallProgressBar.Maximum}";
+                    UpdateOverallProgress(
+                        report.OverallProgress,
+                        totalFilesToProcess,
+                        "files verified",
+                        report.OverallBytesProcessed,
+                        totalBytesToProcess,
+                        showByteProgress: true);
                     break;
 
                 case ProgressReport.ReportType.SlotUpdate:
@@ -1346,48 +1657,52 @@ public partial class MainWindow : Window
         try
         {
             stopwatch.Start();
+            _isPreHashingPhase = true;
+            SetUiForOperationState(true, 0);
+            SetIndeterminateOverallProgress("Collecting files...");
             LogMessage("Collecting files for Verify operation...");
-            ObservableCollection<FileSystemItem> rootItems;
-            List<FileSystemItem> checkedFiles;
-            bool isFullDriveVerification;
-            using (EnterWaitCursor())
+
+            ObservableCollection<FileSystemItem> rootItems = SelectedItemsTreeView.ItemsSource as ObservableCollection<FileSystemItem> ?? [];
+            var checkedItemsList = new List<FileSystemItem>();
+            IsProgrammaticallyUpdatingTree = true;
+            try
             {
-                rootItems = SelectedItemsTreeView.ItemsSource as ObservableCollection<FileSystemItem> ?? [];
-                var checkedItemsList = new List<FileSystemItem>();
-                IsProgrammaticallyUpdatingTree = true;
-                try
+                await foreach (var item in GetCheckedItems(
+                    rootItems,
+                    gracefulToken,
+                    (dirs, files) => SetIndeterminateOverallProgress($"Collecting files... ({dirs:N0} dirs, {files:N0} files found)")))
                 {
-                    await foreach (var item in GetCheckedItems(rootItems, gracefulToken))
-                    {
-                        checkedItemsList.Add(item);
-                    }
+                    checkedItemsList.Add(item);
                 }
-                finally
-                {
-                    IsProgrammaticallyUpdatingTree = false;
-                }
-                gracefulToken.ThrowIfCancellationRequested();
+            }
+            finally
+            {
+                IsProgrammaticallyUpdatingTree = false;
+            }
+            gracefulToken.ThrowIfCancellationRequested();
 
-                isFullDriveVerification = rootItems.Count == 1 && rootItems[0].IsChecked == true;
+            bool isFullDriveVerification = rootItems.Count == 1 && rootItems[0].IsChecked == true;
 
-                checkedFiles =
-                [
-                    .. checkedItemsList
-                        .Where(item => !item.IsDirectory && !item.FullPath.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase))
-                ];
-                if (checkedFiles.Count == 0)
-                {
-                    LogMessage("No eligible files selected for Verify operation.");
-                    return;
-                }
+            List<FileSystemItem> checkedFiles =
+            [
+                .. checkedItemsList
+                    .Where(item => !item.IsDirectory && !item.FullPath.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase))
+            ];
+            if (checkedFiles.Count == 0)
+            {
+                LogMessage("No eligible files selected for Verify operation.");
+                return;
             }
 
             int workerThreads = GetSelectedThreadCountClamped();
-            SetUiForOperationState(true, workerThreads);
+            _isPreHashingPhase = false;
+            InitializeWorkerSlots(workerThreads);
 
-            OverallProgressBar.Maximum = checkedFiles.Count;
-            OverallProgressText.Text = $"0/{checkedFiles.Count}";
-            LogMessage($"Found {checkedFiles.Count} files to verify. Using {workerThreads} worker threads.");
+            totalFilesToProcess = checkedFiles.Count;
+            totalBytesToProcess = checkedFiles.Sum(f => f.FileSize);
+
+            UpdateOverallProgress(0, totalFilesToProcess, "files verified", 0, totalBytesToProcess, showByteProgress: true);
+            LogMessage($"Found {totalFilesToProcess:N0} files ({FormatFileSize(totalBytesToProcess)}) to verify. Using {workerThreads} worker threads.");
             var fileQueue = new ConcurrentQueue<FileSystemItem>(checkedFiles);
 
             var consumerTasks = new List<Task>();
@@ -1415,8 +1730,8 @@ public partial class MainWindow : Window
                             }
 
                             Interlocked.Increment(ref _activeWorkerCount);
-                            var fileInfo = new FileInfo(fileItem.FullPath);
-                            long fileSize = fileInfo.Length;
+                            long fileSize = fileItem.FileSize;
+                            long fileReportedBytes = 0;
 
                             // Throttle small-file slot updates so fast NVMe/SSD drives do not flood the WPF Dispatcher.
                             long nowTicks = Stopwatch.GetTimestamp();
@@ -1449,7 +1764,24 @@ public partial class MainWindow : Window
                                 {
                                     if (File.Exists(fileItem.FullPath))
                                     {
-                                        string currentHash = await CalculateSha256(fileItem.FullPath, forceToken, slotProgress);
+                                        string currentHash = await CalculateSha256(
+                                            fileItem.FullPath,
+                                            forceToken,
+                                            slotProgress,
+                                            delta =>
+                                            {
+                                                fileReportedBytes += delta;
+                                                long liveBytes = Interlocked.Add(ref overallBytesProcessed, delta);
+                                                if (TryConsumeThrottleWindow(ref lastOverallReportTicks, OverallByteProgressThrottleTicks))
+                                                {
+                                                    progress.Report(new ProgressReport
+                                                    {
+                                                        Type = ProgressReport.ReportType.OverallFileCompleted,
+                                                        OverallProgress = Volatile.Read(ref _totalFilesProcessed),
+                                                        OverallBytesProcessed = liveBytes
+                                                    });
+                                                }
+                                            });
                                         Interlocked.Add(ref totalBytesHashed, fileSize);
                                         if (string.Equals(currentHash, storedEntry.Hash, StringComparison.OrdinalIgnoreCase))
                                         {
@@ -1476,11 +1808,26 @@ public partial class MainWindow : Window
                             }
                             finally
                             {
+                                // Advance planned bytes for skipped/missing/failed files without skewing totalBytesHashed throughput stats.
+                                if (!forceToken.IsCancellationRequested)
+                                {
+                                    long deltaAdjust = fileSize - fileReportedBytes;
+                                    if (deltaAdjust != 0)
+                                    {
+                                        Interlocked.Add(ref overallBytesProcessed, deltaAdjust);
+                                    }
+                                }
+
                                 Interlocked.Decrement(ref _activeWorkerCount);
                                 int currentProgress = Interlocked.Increment(ref _totalFilesProcessed);
-                                if (currentProgress == checkedFiles.Count || TryConsumeThrottleWindow(ref lastOverallReportTicks))
+                                if (currentProgress == totalFilesToProcess || TryConsumeThrottleWindow(ref lastOverallReportTicks, OverallByteProgressThrottleTicks))
                                 {
-                                    progress.Report(new ProgressReport { Type = ProgressReport.ReportType.OverallFileCompleted, OverallProgress = currentProgress });
+                                    progress.Report(new ProgressReport
+                                    {
+                                        Type = ProgressReport.ReportType.OverallFileCompleted,
+                                        OverallProgress = currentProgress,
+                                        OverallBytesProcessed = Interlocked.Read(ref overallBytesProcessed)
+                                    });
                                 }
                             }
                         }
@@ -1600,6 +1947,7 @@ public partial class MainWindow : Window
             SetUiForOperationState(false);
             _cancellationState = CancellationState.NotCancelled;
             _activeOperation = ActiveOperationKind.None;
+            _isPreHashingPhase = false;
             _activeWorkerCount = 0;
             _pauseGate?.Dispose();
             _pauseGate = null;
@@ -1620,8 +1968,18 @@ public partial class MainWindow : Window
         string countNote = _lastExistingShaCount.HasValue
             ? $" ({_lastExistingShaCount.Value:N0} .sha256 file(s) found)"
             : string.Empty;
-        var result = ThemedMessageBox.Show($"Are you sure you want to {actionText.ToLowerInvariant()}{countNote} for all selected items?",
-                                     "Confirm Action", MessageBoxButton.OKCancel, MessageBoxImage.Warning);
+        string deleteComforter = selectedActionIndex == 3
+            ? "\n\nOnly .sha256 files will be deleted; no other files will be affected."
+            : string.Empty;
+        MessageBoxResult defaultButton = selectedActionIndex == 3
+            ? MessageBoxResult.Cancel
+            : MessageBoxResult.None;
+        var result = ThemedMessageBox.Show(
+            $"Are you sure you want to {actionText.ToLowerInvariant()}{countNote} for all selected directories?{deleteComforter}",
+            "Confirm Action",
+            MessageBoxButton.OKCancel,
+            MessageBoxImage.Warning,
+            defaultButton);
         if (result != MessageBoxResult.OK)
         {
             LogMessage("Action canceled by user.");
@@ -1637,45 +1995,47 @@ public partial class MainWindow : Window
         try
         {
             stopwatch.Start();
-            LogMessage($"Collecting items for: {actionText}...");
-            List<string?> directoriesToProcess;
-            using (EnterWaitCursor())
+            SetUiForOperationState(true, 0);
+            SetIndeterminateOverallProgress("Collecting directories...");
+            LogMessage($"Collecting directories for: {actionText}...");
+
+            var rootItems = SelectedItemsTreeView.ItemsSource as ObservableCollection<FileSystemItem> ?? [];
+            var checkedItemsList = new List<FileSystemItem>();
+            IsProgrammaticallyUpdatingTree = true;
+            try
             {
-                var rootItems = SelectedItemsTreeView.ItemsSource as ObservableCollection<FileSystemItem> ?? [];
-                var checkedItemsList = new List<FileSystemItem>();
-                IsProgrammaticallyUpdatingTree = true;
-                try
+                await foreach (var item in GetCheckedItems(
+                    rootItems,
+                    token,
+                    (dirs, _) => SetIndeterminateOverallProgress($"Collecting directories... ({dirs:N0} dirs found)")))
                 {
-                    await foreach (var item in GetCheckedItems(rootItems, token))
-                    {
-                        checkedItemsList.Add(item);
-                    }
-                }
-                finally
-                {
-                    IsProgrammaticallyUpdatingTree = false;
-                }
-                token.ThrowIfCancellationRequested();
-                directoriesToProcess =
-                [
-                    .. checkedItemsList
-                        .Select(item => item.IsDirectory ? item.FullPath : Path.GetDirectoryName(item.FullPath))
-                        .Where(dir => !string.IsNullOrEmpty(dir))
-                        .Distinct(StringComparer.OrdinalIgnoreCase)
-                ];
-                if (directoriesToProcess.Count == 0)
-                {
-                    LogMessage("No eligible files or directories selected for this action.");
-                    return;
+                    checkedItemsList.Add(item);
                 }
             }
+            finally
+            {
+                IsProgrammaticallyUpdatingTree = false;
+            }
+            token.ThrowIfCancellationRequested();
+            List<string?> directoriesToProcess =
+            [
+                .. checkedItemsList
+                    .Select(item => item.IsDirectory ? item.FullPath : Path.GetDirectoryName(item.FullPath))
+                    .Where(dir => !string.IsNullOrEmpty(dir))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+            ];
+            if (directoriesToProcess.Count == 0)
+            {
+                LogMessage("No eligible files or directories selected for this action.");
+                return;
+            }
 
-            SetUiForOperationState(true, 1);
-            OverallProgressBar.Maximum = directoriesToProcess.Count;
-            OverallProgressText.Text = $"0/{directoriesToProcess.Count}";
-            LogMessage($"Found {directoriesToProcess.Count} directories to check. Starting...");
+            InitializeWorkerSlots(1);
+            UpdateOverallProgress(0, directoriesToProcess.Count, "directories processed");
+            LogMessage($"Found {directoriesToProcess.Count:N0} directories to check. Starting...");
 
             var errorDetails = new List<string>();
+            long lastOverallReportTicks = 0;
             await Task.Run(() =>
             {
                 for (int i = 0; i < directoriesToProcess.Count; i++)
@@ -1716,11 +2076,13 @@ public partial class MainWindow : Window
                         }
                     }
                     int currentProgress = i + 1;
-                    Application.Current.Dispatcher.Invoke(() =>
+                    if (currentProgress == directoriesToProcess.Count || TryConsumeThrottleWindow(ref lastOverallReportTicks))
                     {
-                        OverallProgressBar.Value = currentProgress;
-                        OverallProgressText.Text = $"{currentProgress}/{directoriesToProcess.Count}";
-                    });
+                        Application.Current.Dispatcher.Invoke(() =>
+                        {
+                            UpdateOverallProgress(currentProgress, directoriesToProcess.Count, "directories processed");
+                        });
+                    }
                 }
             }, token);
             LogMessage($"Action '{actionText}' complete. Total .SHA256 files affected: {filesAffected}.");
@@ -1752,20 +2114,33 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>
+    /// Scans the selected directories and reports how many files have or lack entries in their folder's
+    /// <c>.sha256</c> manifest, using the built-in progress bar, parallel manifest reads, and live cancellation.
+    /// </summary>
     private async void CountEntriesButton_Click(object sender, RoutedEventArgs e)
     {
-        IsEnabled = false;
-        IDisposable? waitCursor = EnterWaitCursor();
+        _activeOperation = ActiveOperationKind.CountEntries;
+        _cancellationTokenSource = new CancellationTokenSource();
+        var token = _cancellationTokenSource.Token;
+        var stopwatch = Stopwatch.StartNew();
 
         try
         {
+            SetUiForOperationState(true, 0);
+            SetIndeterminateOverallProgress("Collecting files...");
             LogMessage("Counting .sha256 entries for selected files...");
+
+            // 1. Collect checked files with live indeterminate discovery progress.
             var rootItems = SelectedItemsTreeView.ItemsSource as ObservableCollection<FileSystemItem> ?? [];
             var checkedItemsList = new List<FileSystemItem>();
             IsProgrammaticallyUpdatingTree = true;
             try
             {
-                await foreach (var item in GetCheckedItems(rootItems, CancellationToken.None))
+                await foreach (var item in GetCheckedItems(
+                    rootItems,
+                    token,
+                    (dirs, files) => SetIndeterminateOverallProgress($"Collecting files... ({dirs:N0} dirs, {files:N0} files found)")))
                 {
                     checkedItemsList.Add(item);
                 }
@@ -1774,6 +2149,7 @@ public partial class MainWindow : Window
             {
                 IsProgrammaticallyUpdatingTree = false;
             }
+            token.ThrowIfCancellationRequested();
 
             var checkedFiles = checkedItemsList
                 .Where(item => !item.IsDirectory && !item.FullPath.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase))
@@ -1781,62 +2157,107 @@ public partial class MainWindow : Window
             if (checkedFiles.Count == 0)
             {
                 LogMessage("No eligible files selected to count.");
-                waitCursor.Dispose();
-                waitCursor = null;
+                SetUiForOperationState(false);
                 ThemedMessageBox.Show("No eligible files were selected.", "Count Entries", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
 
+            // 2. Group by directory and check manifests in parallel with determinate 250 ms progress updates.
+            var dirGroups = checkedFiles
+                .GroupBy(f => Path.GetDirectoryName(f.FullPath) ?? string.Empty, StringComparer.OrdinalIgnoreCase)
+                .Where(g => !string.IsNullOrEmpty(g.Key))
+                .Select(g => (DirPath: g.Key, Files: g.ToList()))
+                .ToList();
+            int totalDirs = dirGroups.Count;
+            int workerThreads = GetSelectedThreadCountClamped();
+
+            UpdateDirectoryCheckProgress(0, totalDirs, $"Checking .sha256 files: 0 / {totalDirs:N0} directories (0 with entry, 0 without)");
+
             int filesWithEntry = 0;
             int filesWithoutEntry = 0;
+            int checkedDirs = 0;
+            long lastReportTicks = 0;
+            IProgress<(int CheckedDirs, int WithEntry, int WithoutEntry)> countProgress =
+                new Progress<(int CheckedDirs, int WithEntry, int WithoutEntry)>(u =>
+                    UpdateDirectoryCheckProgress(
+                        u.CheckedDirs,
+                        totalDirs,
+                        $"Checking .sha256 files: {u.CheckedDirs:N0} / {totalDirs:N0} directories ({u.WithEntry:N0} with entry, {u.WithoutEntry:N0} without)"));
 
             await Task.Run(() =>
             {
-                var shaFileCache = new Dictionary<string, Dictionary<string, Sha256Entry>>(StringComparer.OrdinalIgnoreCase);
-                foreach (var fileItem in checkedFiles)
-                {
-                    string directoryPath = Path.GetDirectoryName(fileItem.FullPath) ?? string.Empty;
-                    if (string.IsNullOrEmpty(directoryPath))
+                Parallel.For(
+                    0,
+                    totalDirs,
+                    new ParallelOptions { MaxDegreeOfParallelism = workerThreads, CancellationToken = token },
+                    groupIndex =>
                     {
-                        continue;
-                    }
-
-                    if (!shaFileCache.TryGetValue(directoryPath, out Dictionary<string, Sha256Entry>? value))
-                    {
-                        string sha256FileName = Path.GetPathRoot(directoryPath) == directoryPath ? ".sha256" : Path.GetFileName(directoryPath) + ".sha256";
+                        var (directoryPath, groupFiles) = dirGroups[groupIndex];
+                        string sha256FileName = Path.GetPathRoot(directoryPath) == directoryPath
+                            ? ".sha256"
+                            : Path.GetFileName(directoryPath) + ".sha256";
                         string sha256FilePath = Path.Combine(directoryPath, sha256FileName);
-                        value = ReadSha256File(sha256FilePath);
-                        shaFileCache[directoryPath] = value;
-                    }
+                        Dictionary<string, Sha256Entry> entries = ReadSha256File(sha256FilePath);
 
-                    if (value.ContainsKey(fileItem.Name))
-                    {
-                        filesWithEntry++;
-                    }
-                    else
-                    {
-                        filesWithoutEntry++;
-                    }
-                }
-            });
-            LogMessage($"Counting complete. Total files checked: {checkedFiles.Count}");
-            LogMessage($"Files WITH an entry in a .sha256 file: {filesWithEntry}");
-            LogMessage($"Files WITHOUT an entry in a .sha256 file: {filesWithoutEntry}");
+                        int localWith = 0;
+                        int localWithout = 0;
+                        foreach (FileSystemItem fileItem in groupFiles)
+                        {
+                            if (entries.ContainsKey(fileItem.Name))
+                            {
+                                localWith++;
+                            }
+                            else
+                            {
+                                localWithout++;
+                            }
+                        }
 
-            // Restore the normal arrow cursor before displaying the summary dialog.
-            waitCursor.Dispose();
-            waitCursor = null;
+                        int totalWith = localWith > 0
+                            ? Interlocked.Add(ref filesWithEntry, localWith)
+                            : Volatile.Read(ref filesWithEntry);
+                        int totalWithout = localWithout > 0
+                            ? Interlocked.Add(ref filesWithoutEntry, localWithout)
+                            : Volatile.Read(ref filesWithoutEntry);
+                        int dirsDone = Interlocked.Increment(ref checkedDirs);
 
-            string message = $"Counting complete for {checkedFiles.Count} selected files.\n\n" +
-                             $"Files with an entry: {filesWithEntry}\n" +
-                             $"Files without an entry: {filesWithoutEntry}\n\n" +
+                        if (dirsDone == totalDirs || TryConsumeThrottleWindow(ref lastReportTicks, OverallByteProgressThrottleTicks))
+                        {
+                            countProgress.Report((dirsDone, totalWith, totalWithout));
+                        }
+                    });
+            }, token);
+
+            stopwatch.Stop();
+            LogMessage($"Counting complete. Total files checked: {checkedFiles.Count:N0}");
+            LogMessage($"Files WITH an entry in a .sha256 file: {filesWithEntry:N0}");
+            LogMessage($"Files WITHOUT an entry in a .sha256 file: {filesWithoutEntry:N0}");
+
+            // Restore the TreeView before displaying the summary dialog.
+            SetUiForOperationState(false);
+
+            string message = $"Counting complete for {checkedFiles.Count:N0} selected files.\n\n" +
+                             $"Files with an entry: {filesWithEntry:N0}\n" +
+                             $"Files without an entry: {filesWithoutEntry:N0}\n\n" +
                              "IMPORTANT: This operation did NOT verify the hash values. It only checked for the presence of an entry in the corresponding .sha256 file.";
             ThemedMessageBox.Show(this, message, "Count .sha256 Entries Complete", MessageBoxButton.OK, MessageBoxImage.Information);
         }
+        catch (OperationCanceledException)
+        {
+            LogMessage("Count entries operation was canceled by the user.");
+        }
+        catch (Exception ex)
+        {
+            LogMessage($"Error while counting .sha256 entries: {ex.Message}");
+        }
         finally
         {
-            waitCursor?.Dispose();
-            IsEnabled = true;
+            stopwatch.Stop();
+            LogMessage($"Total elapsed time: {FormatElapsed(stopwatch.Elapsed)}");
+            SetUiForOperationState(false);
+            _activeOperation = ActiveOperationKind.None;
+            _cancellationTokenSource?.Dispose();
+            _cancellationTokenSource = null;
         }
     }
 
@@ -1931,6 +2352,10 @@ public partial class MainWindow : Window
             var stopwatch = new Stopwatch();
             var hashingStopwatch = new Stopwatch();
             long totalBytesHashed = 0;
+            int compareTotalItems = 0;
+            long compareTotalBytes = 0;
+            string compareItemUnit = "files compared";
+            bool compareShowBytes = false;
 
             int workerThreads = (type is ComparisonType.Crc64 or ComparisonType.Sha256) ? GetSelectedThreadCountClamped() : 0;
             SetUiForOperationState(true, workerThreads);
@@ -1940,8 +2365,13 @@ public partial class MainWindow : Window
                 switch (report.Type)
                 {
                     case ProgressReport.ReportType.OverallFileCompleted:
-                        OverallProgressBar.Value = report.OverallProgress;
-                        OverallProgressText.Text = $"{report.OverallProgress}/{OverallProgressBar.Maximum}";
+                        UpdateOverallProgress(
+                            report.OverallProgress,
+                            compareTotalItems,
+                            compareItemUnit,
+                            report.OverallBytesProcessed,
+                            compareTotalBytes,
+                            compareShowBytes);
                         break;
                     case ProgressReport.ReportType.SlotUpdate:
                         if (report.SlotIndex < _workerSlots.Count)
@@ -2010,13 +2440,17 @@ public partial class MainWindow : Window
                         var mismatches = new List<string>();
 
                         // Setup progress bar maximum
+                        compareTotalItems = filesA.Count + filesB.Count;
+                        compareTotalBytes = 0;
+                        compareItemUnit = "files compared";
+                        compareShowBytes = false;
                         Application.Current.Dispatcher.Invoke(() =>
                         {
-                            OverallProgressBar.Maximum = filesA.Count + filesB.Count;
-                            OverallProgressText.Text = $"0/{OverallProgressBar.Maximum}";
+                            UpdateOverallProgress(0, compareTotalItems, compareItemUnit);
                         });
 
                         int processedCount = 0;
+                        long lastOverallReportTicks = 0;
                         progress.Report(new ProgressReport { Type = ProgressReport.ReportType.StatusMessage, Message = "Comparing file names, sizes, and modification dates..." });
 
                         // Phase 1: Compare A to B
@@ -2057,7 +2491,10 @@ public partial class MainWindow : Window
                             }
 
                             processedCount++;
-                            progress.Report(new ProgressReport { Type = ProgressReport.ReportType.OverallFileCompleted, OverallProgress = processedCount });
+                            if (processedCount == compareTotalItems || TryConsumeThrottleWindow(ref lastOverallReportTicks))
+                            {
+                                progress.Report(new ProgressReport { Type = ProgressReport.ReportType.OverallFileCompleted, OverallProgress = processedCount });
+                            }
                         }
 
                         // Phase 2: Check for files in B only
@@ -2072,7 +2509,10 @@ public partial class MainWindow : Window
                             }
 
                             processedCount++;
-                            progress.Report(new ProgressReport { Type = ProgressReport.ReportType.OverallFileCompleted, OverallProgress = processedCount });
+                            if (processedCount == compareTotalItems || TryConsumeThrottleWindow(ref lastOverallReportTicks))
+                            {
+                                progress.Report(new ProgressReport { Type = ProgressReport.ReportType.OverallFileCompleted, OverallProgress = processedCount });
+                            }
                         }
 
                         // Logging results
@@ -2153,12 +2593,17 @@ public partial class MainWindow : Window
 
                         if (equalSizePairs.Count > 0)
                         {
-                            progress.Report(new ProgressReport { Type = ProgressReport.ReportType.StatusMessage, Message = $"Calculating and comparing CRC64 checksums for {equalSizePairs.Count} files using {workerThreads} worker threads..." });
+                            compareTotalItems = equalSizePairs.Count;
+                            compareTotalBytes = equalSizePairs.Sum(p => p.A.Size + p.B.Size);
+                            compareItemUnit = "file pairs compared";
+                            compareShowBytes = true;
+                            long overallBytesProcessed = 0;
+
+                            progress.Report(new ProgressReport { Type = ProgressReport.ReportType.StatusMessage, Message = $"Calculating and comparing CRC64 checksums for {compareTotalItems:N0} files ({FormatFileSize(compareTotalBytes)}) using {workerThreads} worker threads..." });
 
                             Application.Current.Dispatcher.Invoke(() =>
                             {
-                                OverallProgressBar.Maximum = equalSizePairs.Count;
-                                OverallProgressText.Text = $"0/{OverallProgressBar.Maximum}";
+                                UpdateOverallProgress(0, compareTotalItems, compareItemUnit, 0, compareTotalBytes, showByteProgress: true);
                             });
 
                             int processedCount = 0;
@@ -2188,6 +2633,23 @@ public partial class MainWindow : Window
                                             Interlocked.Increment(ref _activeWorkerCount);
                                             var metaA = pair.A;
                                             var metaB = pair.B;
+                                            long plannedBytes = metaA.Size + metaB.Size;
+                                            long pairReportedBytes = 0;
+
+                                            void ReportPairBytes(long delta)
+                                            {
+                                                pairReportedBytes += delta;
+                                                long liveBytes = Interlocked.Add(ref overallBytesProcessed, delta);
+                                                if (TryConsumeThrottleWindow(ref lastOverallReportTicks, OverallByteProgressThrottleTicks))
+                                                {
+                                                    progress.Report(new ProgressReport
+                                                    {
+                                                        Type = ProgressReport.ReportType.OverallFileCompleted,
+                                                        OverallProgress = Volatile.Read(ref processedCount),
+                                                        OverallBytesProcessed = liveBytes
+                                                    });
+                                                }
+                                            }
 
                                             bool isLargeFile = metaA.Size > LargeFileThreshold;
                                             long nowTicks = Stopwatch.GetTimestamp();
@@ -2218,7 +2680,7 @@ public partial class MainWindow : Window
                                                         StatusText = "CRC64 A..."
                                                     });
                                                 }
-                                                ulong crcA = await Crc64.CalculateAsync(metaA.FullPath, forceToken, progress, slotIndex);
+                                                ulong crcA = await Crc64.CalculateAsync(metaA.FullPath, forceToken, progress, slotIndex, ReportPairBytes);
 
                                                 if (isLargeFile)
                                                 {
@@ -2231,8 +2693,8 @@ public partial class MainWindow : Window
                                                         StatusText = "CRC64 B..."
                                                     });
                                                 }
-                                                ulong crcB = await Crc64.CalculateAsync(metaB.FullPath, forceToken, progress, slotIndex);
-                                                Interlocked.Add(ref totalBytesHashed, metaA.Size + metaB.Size);
+                                                ulong crcB = await Crc64.CalculateAsync(metaB.FullPath, forceToken, progress, slotIndex, ReportPairBytes);
+                                                Interlocked.Add(ref totalBytesHashed, plannedBytes);
 
                                                 if (crcA == crcB)
                                                 {
@@ -2249,15 +2711,25 @@ public partial class MainWindow : Window
                                             }
                                             finally
                                             {
+                                                if (!forceToken.IsCancellationRequested)
+                                                {
+                                                    long deltaAdjust = plannedBytes - pairReportedBytes;
+                                                    if (deltaAdjust != 0)
+                                                    {
+                                                        Interlocked.Add(ref overallBytesProcessed, deltaAdjust);
+                                                    }
+                                                }
+
                                                 Interlocked.Decrement(ref _activeWorkerCount);
                                                 int currentProgress = Interlocked.Increment(ref processedCount);
                                                 Interlocked.Exchange(ref _compareProcessedCount, currentProgress);
-                                                if (currentProgress == equalSizePairs.Count || TryConsumeThrottleWindow(ref lastOverallReportTicks))
+                                                if (currentProgress == compareTotalItems || TryConsumeThrottleWindow(ref lastOverallReportTicks, OverallByteProgressThrottleTicks))
                                                 {
                                                     progress.Report(new ProgressReport
                                                     {
                                                         Type = ProgressReport.ReportType.OverallFileCompleted,
-                                                        OverallProgress = currentProgress
+                                                        OverallProgress = currentProgress,
+                                                        OverallBytesProcessed = Interlocked.Read(ref overallBytesProcessed)
                                                     });
                                                 }
                                             }
@@ -2283,9 +2755,7 @@ public partial class MainWindow : Window
                         {
                             Application.Current.Dispatcher.Invoke(() =>
                             {
-                                OverallProgressBar.Maximum = 1;
-                                OverallProgressBar.Value = 1;
-                                OverallProgressText.Text = "1/1";
+                                UpdateOverallProgress(0, 0, "file pairs compared", 0, 0, showByteProgress: true);
                             });
                         }
 
@@ -2458,12 +2928,17 @@ public partial class MainWindow : Window
 
                         if (uniqueFilesToHash.Count > 0)
                         {
-                            progress.Report(new ProgressReport { Type = ProgressReport.ReportType.StatusMessage, Message = $"Calculating SHA256 hashes for {uniqueFilesToHash.Count} files using {workerThreads} worker threads..." });
+                            compareTotalItems = uniqueFilesToHash.Count;
+                            compareTotalBytes = uniqueFilesToHash.Sum(m => m.Size);
+                            compareItemUnit = "files hashed";
+                            compareShowBytes = true;
+                            long overallBytesProcessed = 0;
+
+                            progress.Report(new ProgressReport { Type = ProgressReport.ReportType.StatusMessage, Message = $"Calculating SHA256 hashes for {compareTotalItems:N0} files ({FormatFileSize(compareTotalBytes)}) using {workerThreads} worker threads..." });
 
                             Application.Current.Dispatcher.Invoke(() =>
                             {
-                                OverallProgressBar.Maximum = uniqueFilesToHash.Count;
-                                OverallProgressText.Text = $"0/{OverallProgressBar.Maximum}";
+                                UpdateOverallProgress(0, compareTotalItems, compareItemUnit, 0, compareTotalBytes, showByteProgress: true);
                             });
 
                             int processedCount = 0;
@@ -2492,6 +2967,8 @@ public partial class MainWindow : Window
                                             }
 
                                             Interlocked.Increment(ref _activeWorkerCount);
+                                            long plannedBytes = meta.Size;
+                                            long fileReportedBytes = 0;
 
                                             long nowTicks = Stopwatch.GetTimestamp();
                                             if (meta.Size > LargeFileThreshold || nowTicks - lastSlotReportTicks >= UiProgressThrottleTicks)
@@ -2511,9 +2988,26 @@ public partial class MainWindow : Window
 
                                             try
                                             {
-                                                string hash = await CalculateSha256(meta.FullPath, forceToken, slotProgress);
+                                                string hash = await CalculateSha256(
+                                                    meta.FullPath,
+                                                    forceToken,
+                                                    slotProgress,
+                                                    delta =>
+                                                    {
+                                                        fileReportedBytes += delta;
+                                                        long liveBytes = Interlocked.Add(ref overallBytesProcessed, delta);
+                                                        if (TryConsumeThrottleWindow(ref lastOverallReportTicks, OverallByteProgressThrottleTicks))
+                                                        {
+                                                            progress.Report(new ProgressReport
+                                                            {
+                                                                Type = ProgressReport.ReportType.OverallFileCompleted,
+                                                                OverallProgress = Volatile.Read(ref processedCount),
+                                                                OverallBytesProcessed = liveBytes
+                                                            });
+                                                        }
+                                                    });
                                                 meta.Sha256Hash = hash;
-                                                Interlocked.Add(ref totalBytesHashed, meta.Size);
+                                                Interlocked.Add(ref totalBytesHashed, plannedBytes);
                                             }
                                             catch (Exception fileEx) when (fileEx is not OperationCanceledException)
                                             {
@@ -2521,15 +3015,25 @@ public partial class MainWindow : Window
                                             }
                                             finally
                                             {
+                                                if (!forceToken.IsCancellationRequested)
+                                                {
+                                                    long deltaAdjust = plannedBytes - fileReportedBytes;
+                                                    if (deltaAdjust != 0)
+                                                    {
+                                                        Interlocked.Add(ref overallBytesProcessed, deltaAdjust);
+                                                    }
+                                                }
+
                                                 Interlocked.Decrement(ref _activeWorkerCount);
                                                 int currentProgress = Interlocked.Increment(ref processedCount);
                                                 Interlocked.Exchange(ref _compareProcessedCount, currentProgress);
-                                                if (currentProgress == uniqueFilesToHash.Count || TryConsumeThrottleWindow(ref lastOverallReportTicks))
+                                                if (currentProgress == compareTotalItems || TryConsumeThrottleWindow(ref lastOverallReportTicks, OverallByteProgressThrottleTicks))
                                                 {
                                                     progress.Report(new ProgressReport
                                                     {
                                                         Type = ProgressReport.ReportType.OverallFileCompleted,
-                                                        OverallProgress = currentProgress
+                                                        OverallProgress = currentProgress,
+                                                        OverallBytesProcessed = Interlocked.Read(ref overallBytesProcessed)
                                                     });
                                                 }
                                             }
@@ -2555,9 +3059,7 @@ public partial class MainWindow : Window
                         {
                             Application.Current.Dispatcher.Invoke(() =>
                             {
-                                OverallProgressBar.Maximum = 1;
-                                OverallProgressBar.Value = 1;
-                                OverallProgressText.Text = "1/1";
+                                UpdateOverallProgress(0, 0, "files hashed", 0, 0, showByteProgress: true);
                             });
                         }
 
@@ -2709,11 +3211,25 @@ public partial class MainWindow : Window
         }
     }
 
-    private static async Task<string> CalculateSha256(string filePath, CancellationToken token, IProgress<ProgressReport> progress)
+    /// <summary>
+    /// Asynchronously computes the lowercase hexadecimal SHA-256 digest of a file, reporting
+    /// per-slot speed/ETA updates and incremental byte deltas roughly every 250 ms.
+    /// </summary>
+    /// <param name="filePath">Full path to the file to hash.</param>
+    /// <param name="token">Cancellation token used to abort reading.</param>
+    /// <param name="progress">Progress sink receiving per-worker slot updates.</param>
+    /// <param name="onBytesRead">Optional callback receiving incremental bytes read since the previous invocation.</param>
+    /// <returns>The lowercase hexadecimal SHA-256 hash string.</returns>
+    private static async Task<string> CalculateSha256(
+        string filePath,
+        CancellationToken token,
+        IProgress<ProgressReport> progress,
+        Action<long>? onBytesRead = null)
     {
         const int bufferSize = 1024 * 64; // 64KB buffer
         var buffer = new byte[bufferSize];
         long totalBytesRead = 0;
+        long reportedBytes = 0;
         var stopwatch = new Stopwatch();
         var lastReportTime = DateTime.MinValue;
 
@@ -2723,38 +3239,59 @@ public partial class MainWindow : Window
 
         int bytesRead;
         stopwatch.Start();
-        while ((bytesRead = await stream.ReadAsync(buffer, token)) > 0)
+        try
         {
-            sha256.TransformBlock(buffer, 0, bytesRead, null, 0);
-            totalBytesRead += bytesRead;
-
-            if (DateTime.UtcNow - lastReportTime > TimeSpan.FromMilliseconds(250))
+            while ((bytesRead = await stream.ReadAsync(buffer, token)) > 0)
             {
-                var elapsedSeconds = stopwatch.Elapsed.TotalSeconds;
-                if (elapsedSeconds > 0)
-                {
-                    var speed = (long)(totalBytesRead / elapsedSeconds);
-                    var remainingBytes = fileLength - totalBytesRead;
-                    var estimatedSecondsRemaining = speed > 0 ? (double)remainingBytes / speed : 0;
-                    var percentage = (int)((double)totalBytesRead / fileLength * 100);
+                sha256.TransformBlock(buffer, 0, bytesRead, null, 0);
+                totalBytesRead += bytesRead;
 
-                    string statusText = $"{FormatFileSize(speed)}/s";
-                    if (estimatedSecondsRemaining > 3)
+                if (DateTime.UtcNow - lastReportTime > TimeSpan.FromMilliseconds(250))
+                {
+                    long delta = totalBytesRead - reportedBytes;
+                    if (delta > 0)
                     {
-                        statusText += $" {FormatTimeSpan(TimeSpan.FromSeconds(estimatedSecondsRemaining))}";
+                        reportedBytes = totalBytesRead;
+                        onBytesRead?.Invoke(delta);
                     }
 
-                    progress.Report(new ProgressReport
+                    var elapsedSeconds = stopwatch.Elapsed.TotalSeconds;
+                    if (elapsedSeconds > 0)
                     {
-                        Type = ProgressReport.ReportType.SlotUpdate,
-                        UpdateType = ProgressReport.SlotUpdateType.InProgress,
-                        ProgressPercentage = percentage,
-                        StatusText = statusText
-                    });
+                        var speed = (long)(totalBytesRead / elapsedSeconds);
+                        var remainingBytes = fileLength - totalBytesRead;
+                        var estimatedSecondsRemaining = speed > 0 ? (double)remainingBytes / speed : 0;
+                        var percentage = (int)((double)totalBytesRead / fileLength * 100);
+
+                        string statusText = $"{FormatFileSize(speed)}/s";
+                        if (estimatedSecondsRemaining > 3)
+                        {
+                            statusText += $" {FormatTimeSpan(TimeSpan.FromSeconds(estimatedSecondsRemaining))}";
+                        }
+
+                        progress.Report(new ProgressReport
+                        {
+                            Type = ProgressReport.ReportType.SlotUpdate,
+                            UpdateType = ProgressReport.SlotUpdateType.InProgress,
+                            ProgressPercentage = percentage,
+                            StatusText = statusText
+                        });
+                    }
+
                     lastReportTime = DateTime.UtcNow;
                 }
             }
         }
+        finally
+        {
+            // Flush trailing bytes for short files (<250 ms), final chunks, or partial reads before exit.
+            long remainingDelta = totalBytesRead - reportedBytes;
+            if (remainingDelta > 0)
+            {
+                onBytesRead?.Invoke(remainingDelta);
+            }
+        }
+
         sha256.TransformFinalBlock(buffer, 0, 0);
         return Convert.ToHexStringLower(sha256.Hash!);
     }
@@ -2766,15 +3303,16 @@ public partial class MainWindow : Window
     /// </summary>
     private void CancelOperationButton_Click(object sender, RoutedEventArgs e)
     {
-        // Fast single-click cancel for Benchmark and Existing .sha256 file actions.
-        if (_activeOperation is ActiveOperationKind.Benchmark or ActiveOperationKind.ExistingShaActions)
+        // Fast single-click cancel for Benchmark, Existing .sha256 actions, Count Entries, and pre-hashing discovery/filter phases.
+        if (_activeOperation is ActiveOperationKind.Benchmark or ActiveOperationKind.ExistingShaActions or ActiveOperationKind.CountEntries
+            || _isPreHashingPhase)
         {
             _cancellationTokenSource?.Cancel();
             CancelOperationButton.Content = "Canceling...";
             CancelOperationButton.IsEnabled = false;
             LogMessage(_activeOperation == ActiveOperationKind.Benchmark
                 ? "Benchmark cancellation requested..."
-                : "Action cancellation requested...");
+                : "Operation cancellation requested...");
             return;
         }
 
@@ -2917,7 +3455,7 @@ public partial class MainWindow : Window
         var suf = new[] { "B", "KB", "MB", "GB", "TB", "PB", "EB" };
         if (bytes == 0)
         {
-            return "0" + suf[0];
+            return "0 B";
         }
 
         long absoluteBytes = Math.Abs(bytes);
@@ -2946,13 +3484,42 @@ public partial class MainWindow : Window
         }
     }
 
-    private async IAsyncEnumerable<FileSystemItem> GetCheckedItems(ObservableCollection<FileSystemItem> items, [EnumeratorCancellation] CancellationToken token)
+    /// <summary>
+    /// Lazily traverses checked tree nodes, expanding unloaded directories on demand and optionally
+    /// reporting discovered directory and file counts roughly every 250 ms.
+    /// </summary>
+    /// <param name="items">Root nodes to traverse.</param>
+    /// <param name="token">Cancellation token used to abort traversal.</param>
+    /// <param name="onProgress">Optional callback invoked on the UI thread with <c>(dirsVisited, filesFound)</c>.</param>
+    /// <returns>An asynchronous stream of checked <see cref="FileSystemItem"/> nodes.</returns>
+    private async IAsyncEnumerable<FileSystemItem> GetCheckedItems(
+        ObservableCollection<FileSystemItem> items,
+        [EnumeratorCancellation] CancellationToken token,
+        Action<int, int>? onProgress = null)
     {
+        int dirsVisited = 0;
+        int filesFound = 0;
+        long lastReportTicks = Stopwatch.GetTimestamp();
+
         var stack = new Stack<FileSystemItem>(items.Reverse());
         while (stack.Count > 0)
         {
             token.ThrowIfCancellationRequested();
             var item = stack.Pop();
+            if (item.IsDirectory)
+            {
+                dirsVisited++;
+            }
+            else if (item.IsChecked == true)
+            {
+                filesFound++;
+            }
+
+            if (onProgress != null && TryConsumeThrottleWindow(ref lastReportTicks, OverallByteProgressThrottleTicks))
+            {
+                onProgress(dirsVisited, filesFound);
+            }
+
             if (item.IsChecked == true)
             {
                 yield return item;
@@ -2974,6 +3541,12 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>
+    /// Lazily populates child directory and file nodes for <paramref name="fsi"/> using a single-pass
+    /// OS enumeration so reparse points are skipped and file sizes are captured without extra syscalls.
+    /// </summary>
+    /// <param name="fsi">The directory tree node being expanded.</param>
+    /// <param name="token">Cancellation token used to abort enumeration.</param>
     private async Task LoadChildrenOnDemand(FileSystemItem fsi, CancellationToken token)
     {
         if (!fsi.IsDirectory || !fsi.HasDummyChild)
@@ -2986,11 +3559,52 @@ public partial class MainWindow : Window
 
         try
         {
-            string[] dirs = [];
+            List<(string Name, string FullPath, long Length)> dirs = [];
+            List<(string Name, string FullPath, long Length)> files = [];
+
             try
             {
-                dirs = await Task.Run(() => Directory.GetDirectories(fsi.FullPath), token);
-                Array.Sort(dirs, StringComparer.OrdinalIgnoreCase);
+                await Task.Run(() =>
+                {
+                    // Include Hidden and System entries so protected/hidden files remain visible for hashing and verification.
+                    var options = new EnumerationOptions
+                    {
+                        IgnoreInaccessible = true,
+                        AttributesToSkip = FileAttributes.None,
+                        ReturnSpecialDirectories = false
+                    };
+
+                    var entries = new FileSystemEnumerable<(string Name, string FullPath, bool IsDirectory, long Length)>(
+                        fsi.FullPath,
+                        static (ref entry) => (entry.FileName.ToString(), entry.ToFullPath(), entry.IsDirectory, entry.IsDirectory ? 0L : entry.Length),
+                        options)
+                    {
+                        ShouldIncludePredicate = (ref entry) =>
+                        {
+                            token.ThrowIfCancellationRequested();
+                            return !entry.IsDirectory || (entry.Attributes & FileAttributes.ReparsePoint) == 0;
+                        }
+                    };
+
+                    foreach (var entry in entries)
+                    {
+                        if (entry.IsDirectory)
+                        {
+                            dirs.Add((entry.Name, entry.FullPath, 0L));
+                        }
+                        else
+                        {
+                            files.Add((entry.Name, entry.FullPath, entry.Length));
+                        }
+                    }
+
+                    dirs.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.FullPath, b.FullPath));
+                    files.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.FullPath, b.FullPath));
+                }, token);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (UnauthorizedAccessException)
             {
@@ -2998,41 +3612,21 @@ public partial class MainWindow : Window
             }
             catch (Exception ex)
             {
-                LogMessage($"Error reading subdirectories for '{fsi.FullPath}': {ex.Message}");
+                LogMessage($"Error reading contents for '{fsi.FullPath}': {ex.Message}");
             }
 
             foreach (var dir in dirs)
             {
                 token.ThrowIfCancellationRequested();
-                if ((File.GetAttributes(dir) & FileAttributes.ReparsePoint) == FileAttributes.ReparsePoint)
-                {
-                    continue;
-                }
-
-                var subDirItem = new FileSystemItem { Name = Path.GetFileName(dir), FullPath = dir, IsDirectory = true, HasDummyChild = true, IsChecked = fsi.IsChecked, Parent = fsi };
+                var subDirItem = new FileSystemItem { Name = dir.Name, FullPath = dir.FullPath, IsDirectory = true, HasDummyChild = true, IsChecked = fsi.IsChecked, Parent = fsi };
                 subDirItem.Children.Add(new FileSystemItem());
                 fsi.Children.Add(subDirItem);
-            }
-
-            string[] files = [];
-            try
-            {
-                files = await Task.Run(() => Directory.GetFiles(fsi.FullPath), token);
-                Array.Sort(files, StringComparer.OrdinalIgnoreCase);
-            }
-            catch (UnauthorizedAccessException)
-            {
-                LogMessage($"Access denied to files in directory: {fsi.FullPath}");
-            }
-            catch (Exception ex)
-            {
-                LogMessage($"Error reading files for '{fsi.FullPath}': {ex.Message}");
             }
 
             foreach (var file in files)
             {
                 token.ThrowIfCancellationRequested();
-                var fileItem = new FileSystemItem { Name = Path.GetFileName(file), FullPath = file, IsDirectory = false, IsChecked = fsi.IsChecked, Parent = fsi };
+                var fileItem = new FileSystemItem { Name = file.Name, FullPath = file.FullPath, IsDirectory = false, FileSize = file.Length, IsChecked = fsi.IsChecked, Parent = fsi };
                 fsi.Children.Add(fileItem);
             }
         }
@@ -3128,6 +3722,7 @@ public partial class MainWindow : Window
             Name = dataNode.Name,
             FullPath = dataNode.FullPath,
             IsDirectory = dataNode.IsDirectory,
+            FileSize = dataNode.FileSize,
             IsExpanded = dataNode.ShouldBeExpanded,
             Parent = parentItem
         };
@@ -3179,51 +3774,60 @@ public partial class MainWindow : Window
         return rootDataNodes;
     }
 
+    /// <summary>
+    /// Populates child directory and file metadata under <paramref name="currentPath"/> in a single OS
+    /// enumeration pass, capturing file sizes while skipping excluded folders, reparse points, and excluded files.
+    /// </summary>
+    /// <param name="currentPath">Directory path to enumerate.</param>
+    /// <param name="parentDataNode">Parent tree data node receiving discovered child nodes.</param>
+    /// <param name="allDataNodes">Path-keyed lookup of all constructed tree nodes.</param>
+    /// <param name="skipLargeFiles"><see langword="true"/> to exclude virtualization and backup image extensions.</param>
     private void PopulateDirectoryData(string currentPath, FileSystemNodeData parentDataNode, Dictionary<string, FileSystemNodeData> allDataNodes, bool skipLargeFiles)
     {
+        List<(string Name, string FullPath)> dirs = [];
+        List<(string Name, string FullPath, long Length)> files = [];
+
         try
         {
-            string[] dirs = Directory.GetDirectories(currentPath);
-            Array.Sort(dirs, StringComparer.OrdinalIgnoreCase);
-
-            foreach (var dirPath in dirs)
+            // Include Hidden and System entries so protected/hidden files remain visible in the tree.
+            var options = new EnumerationOptions
             {
-                string dirName = Path.GetFileName(dirPath);
-                if (string.IsNullOrEmpty(dirName) && Directory.Exists(dirPath))
-                {
-                    dirName = new DirectoryInfo(dirPath).Name;
-                }
+                IgnoreInaccessible = true,
+                AttributesToSkip = FileAttributes.None,
+                ReturnSpecialDirectories = false
+            };
 
-                if (string.IsNullOrEmpty(dirName) && Path.GetPathRoot(dirPath) == dirPath)
-                {
-                    dirName = dirPath;
-                }
+            var excludedFolderLookup = ExcludedFolderNames.GetAlternateLookup<ReadOnlySpan<char>>();
+            var excludedFileLookup = ExcludedFileNames.GetAlternateLookup<ReadOnlySpan<char>>();
+            var largeFileExtLookup = LargeFileExtensions.GetAlternateLookup<ReadOnlySpan<char>>();
 
-                if (ExcludedFolderNames.Contains(dirName))
-                {
-                    continue;
-                }
-                if ((File.GetAttributes(dirPath) & FileAttributes.ReparsePoint) == FileAttributes.ReparsePoint)
-                {
-                    continue;
-                }
+            var entries = new FileSystemEnumerable<(string Name, string FullPath, bool IsDirectory, long Length)>(
+                currentPath,
+                static (ref entry) => (entry.FileName.ToString(), entry.ToFullPath(), entry.IsDirectory, entry.IsDirectory ? 0L : entry.Length),
+                options)
+            {
+                ShouldIncludePredicate = (ref entry) =>
+                    entry.IsDirectory
+                        ? (entry.Attributes & FileAttributes.ReparsePoint) == 0
+                            && !excludedFolderLookup.Contains(entry.FileName)
+                        : !excludedFileLookup.Contains(entry.FileName)
+                            && (!skipLargeFiles || !largeFileExtLookup.Contains(Path.GetExtension(entry.FileName)))
+            };
 
-                string normalizedDirPath = dirPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                var dirNode = new FileSystemNodeData
+            foreach (var entry in entries)
+            {
+                if (entry.IsDirectory)
                 {
-                    Name = dirName,
-                    FullPath = dirPath,
-                    IsDirectory = true,
-                    IsExplicitlySelected = _explicitlySelectedPaths.Contains(normalizedDirPath),
-                    ShouldBeExpanded = _explicitlySelectedPaths.Any(p => p.StartsWith(normalizedDirPath + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) || _explicitlySelectedPaths.Contains(normalizedDirPath)
-                };
-                allDataNodes[dirPath] = dirNode;
-                parentDataNode.ChildrenData.Add(dirNode);
-                if (dirNode.ShouldBeExpanded)
+                    dirs.Add((entry.Name, entry.FullPath));
+                }
+                else
                 {
-                    PopulateDirectoryData(dirPath, dirNode, allDataNodes, skipLargeFiles);
+                    files.Add((entry.Name, entry.FullPath, entry.Length));
                 }
             }
+
+            dirs.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.FullPath, b.FullPath));
+            files.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.FullPath, b.FullPath));
         }
         catch (UnauthorizedAccessException)
         {
@@ -3231,46 +3835,53 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            Application.Current.Dispatcher.Invoke(() => LogMessage($"Error reading directories in '{currentPath}': {ex.Message}"));
+            Application.Current.Dispatcher.Invoke(() => LogMessage($"Error reading contents in '{currentPath}': {ex.Message}"));
         }
 
-        try
+        foreach (var dir in dirs)
         {
-            string[] files = Directory.GetFiles(currentPath);
-            Array.Sort(files, StringComparer.OrdinalIgnoreCase);
-
-            foreach (var filePath in files)
+            string dirPath = dir.FullPath;
+            string dirName = dir.Name;
+            if (string.IsNullOrEmpty(dirName) && Directory.Exists(dirPath))
             {
-                string fileName = Path.GetFileName(filePath);
-                if (ExcludedFileNames.Contains(fileName))
-                {
-                    continue;
-                }
-                if (skipLargeFiles && LargeFileExtensions.Contains(Path.GetExtension(fileName)))
-                {
-                    continue;
-                }
+                dirName = new DirectoryInfo(dirPath).Name;
+            }
 
-                string normalizedFilePath = filePath;
-                var fileNode = new FileSystemNodeData
-                {
-                    Name = fileName,
-                    FullPath = filePath,
-                    IsDirectory = false,
-                    IsExplicitlySelected = _explicitlySelectedPaths.Contains(normalizedFilePath),
-                    ShouldBeExpanded = false
-                };
-                allDataNodes[filePath] = fileNode;
-                parentDataNode.ChildrenData.Add(fileNode);
+            if (string.IsNullOrEmpty(dirName) && Path.GetPathRoot(dirPath) == dirPath)
+            {
+                dirName = dirPath;
+            }
+
+            string normalizedDirPath = dirPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var dirNode = new FileSystemNodeData
+            {
+                Name = dirName,
+                FullPath = dirPath,
+                IsDirectory = true,
+                IsExplicitlySelected = _explicitlySelectedPaths.Contains(normalizedDirPath),
+                ShouldBeExpanded = _explicitlySelectedPaths.Any(p => p.StartsWith(normalizedDirPath + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) || _explicitlySelectedPaths.Contains(normalizedDirPath)
+            };
+            allDataNodes[dirPath] = dirNode;
+            parentDataNode.ChildrenData.Add(dirNode);
+            if (dirNode.ShouldBeExpanded)
+            {
+                PopulateDirectoryData(dirPath, dirNode, allDataNodes, skipLargeFiles);
             }
         }
-        catch (UnauthorizedAccessException)
+
+        foreach (var file in files)
         {
-            Application.Current.Dispatcher.Invoke(() => LogMessage($"Access denied to files in directory: {currentPath}"));
-        }
-        catch (Exception ex)
-        {
-            Application.Current.Dispatcher.Invoke(() => LogMessage($"Error reading files in '{currentPath}': {ex.Message}"));
+            var fileNode = new FileSystemNodeData
+            {
+                Name = file.Name,
+                FullPath = file.FullPath,
+                IsDirectory = false,
+                FileSize = file.Length,
+                IsExplicitlySelected = _explicitlySelectedPaths.Contains(file.FullPath),
+                ShouldBeExpanded = false
+            };
+            allDataNodes[file.FullPath] = fileNode;
+            parentDataNode.ChildrenData.Add(fileNode);
         }
     }
 
