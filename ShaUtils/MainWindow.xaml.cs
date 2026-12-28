@@ -632,6 +632,19 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
+    /// Formats the <see cref="ExistingShaActionsHeaderItem"/> label for a known count of existing
+    /// <c>.sha256</c> manifest files.
+    /// </summary>
+    /// <param name="count">The number of <c>.sha256</c> files discovered in the current selection.</param>
+    /// <returns>A concise header string distinguishing manifest files from individual file entries.</returns>
+    private static string FormatExistingShaActionsHeader(int count) => count switch
+    {
+        0 => "No .sha256 files found — actions...",
+        1 => "1 .sha256 file found — actions...",
+        _ => $"{count:N0} .sha256 files found — actions..."
+    };
+
+    /// <summary>
     /// Updates <see cref="ExistingShaActionsHeaderItem"/> on the UI thread during an active Create/Update run
     /// using the pre-run baseline count (when known) plus newly created <c>.sha256</c> manifests.
     /// </summary>
@@ -643,13 +656,12 @@ public partial class MainWindow : Window
         {
             int liveTotal = baselineCount.Value + newlyCreatedCount;
             _lastExistingShaCount = liveTotal;
-            ExistingShaActionsHeaderItem.Content = liveTotal == 0
-                ? "Existing .sha256 actions (none found):"
-                : $"Existing .sha256 actions ({liveTotal:N0} found):";
+            ExistingShaActionsHeaderItem.Content = FormatExistingShaActionsHeader(liveTotal);
         }
         else if (newlyCreatedCount > 0)
         {
-            ExistingShaActionsHeaderItem.Content = $"Existing .sha256 actions (+{newlyCreatedCount:N0} created):";
+            string fileUnit = newlyCreatedCount == 1 ? "file" : "files";
+            ExistingShaActionsHeaderItem.Content = $"+{newlyCreatedCount:N0} .sha256 {fileUnit} created — actions...";
         }
     }
 
@@ -667,11 +679,11 @@ public partial class MainWindow : Window
         var (recursiveDirs, singleDirs) = CollectCheckedCountTargets();
         if (recursiveDirs.Count == 0 && singleDirs.Count == 0)
         {
-            ExistingShaActionsHeaderItem.Content = "Existing .sha256 actions (none selected):";
+            ExistingShaActionsHeaderItem.Content = "Existing .sha256 file actions (none selected)";
             return;
         }
 
-        ExistingShaActionsHeaderItem.Content = "Existing .sha256 actions (counting...):";
+        ExistingShaActionsHeaderItem.Content = "Counting .sha256 files...";
         var cts = new CancellationTokenSource();
         _shaCountCts = cts;
         CancellationToken token = cts.Token;
@@ -682,7 +694,7 @@ public partial class MainWindow : Window
             {
                 string dirUnit = update.ScannedDirs == 1 ? "dir" : "dirs";
                 ExistingShaActionsHeaderItem.Content =
-                    $"Existing .sha256 actions ({update.ShaCount:N0} found, {update.ScannedDirs:N0} {dirUnit}...):";
+                    $"Counting .sha256 files ({update.ShaCount:N0} found, {update.ScannedDirs:N0} {dirUnit}...)";
             }
         });
 
@@ -695,9 +707,7 @@ public partial class MainWindow : Window
             if (generation == _shaCountGeneration)
             {
                 _lastExistingShaCount = finalCount;
-                ExistingShaActionsHeaderItem.Content = finalCount == 0
-                    ? "Existing .sha256 actions (none found):"
-                    : $"Existing .sha256 actions ({finalCount:N0} found):";
+                ExistingShaActionsHeaderItem.Content = FormatExistingShaActionsHeader(finalCount);
             }
         }
         catch (OperationCanceledException)
@@ -708,7 +718,7 @@ public partial class MainWindow : Window
         {
             if (generation == _shaCountGeneration)
             {
-                ExistingShaActionsHeaderItem.Content = "Existing .sha256 actions:";
+                ExistingShaActionsHeaderItem.Content = "Existing .sha256 file actions...";
             }
         }
     }
@@ -881,7 +891,7 @@ public partial class MainWindow : Window
     {
         CancelExistingShaCountScan();
         _lastExistingShaCount = null;
-        ExistingShaActionsHeaderItem.Content = "Existing .sha256 actions (none selected):";
+        ExistingShaActionsHeaderItem.Content = "Existing .sha256 file actions (none selected)";
 
         bool isReady = await Task.Run(() =>
         {
@@ -2116,7 +2126,8 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// Scans the selected directories and reports how many files have or lack entries in their folder's
-    /// <c>.sha256</c> manifest, using the built-in progress bar, parallel manifest reads, and live cancellation.
+    /// <c>.sha256</c> manifest, along with the number of checked folders and existing <c>.sha256</c> files,
+    /// using the built-in progress bar, parallel manifest reads, and live cancellation.
     /// </summary>
     private async void CountEntriesButton_Click(object sender, RoutedEventArgs e)
     {
@@ -2175,6 +2186,7 @@ public partial class MainWindow : Window
 
             int filesWithEntry = 0;
             int filesWithoutEntry = 0;
+            int shaFilesChecked = 0;
             int checkedDirs = 0;
             long lastReportTicks = 0;
             IProgress<(int CheckedDirs, int WithEntry, int WithoutEntry)> countProgress =
@@ -2197,20 +2209,29 @@ public partial class MainWindow : Window
                             ? ".sha256"
                             : Path.GetFileName(directoryPath) + ".sha256";
                         string sha256FilePath = Path.Combine(directoryPath, sha256FileName);
-                        Dictionary<string, Sha256Entry> entries = ReadSha256File(sha256FilePath);
 
                         int localWith = 0;
                         int localWithout = 0;
-                        foreach (FileSystemItem fileItem in groupFiles)
+                        // Avoid allocating an empty dictionary and reading a nonexistent manifest.
+                        if (File.Exists(sha256FilePath))
                         {
-                            if (entries.ContainsKey(fileItem.Name))
+                            Interlocked.Increment(ref shaFilesChecked);
+                            Dictionary<string, Sha256Entry> entries = ReadSha256File(sha256FilePath);
+                            foreach (FileSystemItem fileItem in groupFiles)
                             {
-                                localWith++;
+                                if (entries.ContainsKey(fileItem.Name))
+                                {
+                                    localWith++;
+                                }
+                                else
+                                {
+                                    localWithout++;
+                                }
                             }
-                            else
-                            {
-                                localWithout++;
-                            }
+                        }
+                        else
+                        {
+                            localWithout = groupFiles.Count;
                         }
 
                         int totalWith = localWith > 0
@@ -2229,16 +2250,19 @@ public partial class MainWindow : Window
             }, token);
 
             stopwatch.Stop();
-            LogMessage($"Counting complete. Total files checked: {checkedFiles.Count:N0}");
-            LogMessage($"Files WITH an entry in a .sha256 file: {filesWithEntry:N0}");
-            LogMessage($"Files WITHOUT an entry in a .sha256 file: {filesWithoutEntry:N0}");
+            string fileUnit = checkedFiles.Count == 1 ? "file" : "files";
+            string folderUnit = totalDirs == 1 ? "folder" : "folders";
+            string shaFileUnit = shaFilesChecked == 1 ? ".sha256 file" : ".sha256 files";
+            LogMessage($"Counting complete. Total files checked: {checkedFiles.Count:N0} across {totalDirs:N0} {folderUnit} ({shaFilesChecked:N0} {shaFileUnit} checked).");
+            LogMessage($"Files WITH a .sha256 entry: {filesWithEntry:N0}");
+            LogMessage($"Files WITHOUT a .sha256 entry: {filesWithoutEntry:N0}");
 
             // Restore the TreeView before displaying the summary dialog.
             SetUiForOperationState(false);
 
-            string message = $"Counting complete for {checkedFiles.Count:N0} selected files.\n\n" +
-                             $"Files with an entry: {filesWithEntry:N0}\n" +
-                             $"Files without an entry: {filesWithoutEntry:N0}\n\n" +
+            string message = $"Counting complete for {checkedFiles.Count:N0} selected {fileUnit} across {totalDirs:N0} {folderUnit} ({shaFilesChecked:N0} {shaFileUnit} checked).\n\n" +
+                             $"Files with a .sha256 entry: {filesWithEntry:N0}\n" +
+                             $"Files without a .sha256 entry: {filesWithoutEntry:N0}\n\n" +
                              "IMPORTANT: This operation did NOT verify the hash values. It only checked for the presence of an entry in the corresponding .sha256 file.";
             ThemedMessageBox.Show(this, message, "Count .sha256 Entries Complete", MessageBoxButton.OK, MessageBoxImage.Information);
         }

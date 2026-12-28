@@ -85,7 +85,12 @@
                     <ComboBoxItem>Make new/updated .SHA256 files VISIBLE</ComboBoxItem>
                 </ComboBox>
                 <ComboBox x:Name="ExistingShaFileActionsComboBox" Margin="0,10,0,0" SelectionChanged="ExistingShaFileActionsComboBox_SelectionChanged">
-                    <ComboBoxItem x:Name="ExistingShaActionsHeaderItem">Existing .sha256 actions (none selected):</ComboBoxItem>
+                    <ComboBox.ToolTip>
+                        <TextBlock TextWrapping="Wrap" MaxWidth="340">
+                            Applies to existing .sha256 hash files (one per folder) in the selected directories.&#x0a;Click to hide, unhide, or delete those .sha256 files.
+                        </TextBlock>
+                    </ComboBox.ToolTip>
+                    <ComboBoxItem x:Name="ExistingShaActionsHeaderItem">Existing .sha256 file actions (none selected)</ComboBoxItem>
                     <ComboBoxItem>Make existing .SHA256 files HIDDEN</ComboBoxItem>
                     <ComboBoxItem>Make existing .SHA256 files VISIBLE</ComboBoxItem>
                     <ComboBoxItem>DELETE all existing .SHA256 files</ComboBoxItem>
@@ -107,8 +112,14 @@
                 <CheckBox x:Name="SkipLargeFilesCheckBox" Content="Skip Virtualization &amp; Backup Files (.vhd, .tibx, etc.)"
                            IsChecked="False" Margin="0,10,0,0"/>
                 <!-- NEW: Count Entries Button -->
-                <Button x:Name="CountEntriesButton" Content="Count files with/without .sha256 file entries" 
-                        Padding="5" Margin="0,10,0,0" Click="CountEntriesButton_Click"/>
+                <Button x:Name="CountEntriesButton" Content="Count files with/without entries in .sha256 files"
+                        Padding="5" Margin="0,10,0,0" Click="CountEntriesButton_Click">
+                    <Button.ToolTip>
+                        <TextBlock TextWrapping="Wrap" MaxWidth="340">
+                            Counts how many selected data files have or lack a matching entry in their folder's .sha256 file.&#x0a;Does not re-hash files or verify existing hash values.
+                        </TextBlock>
+                    </Button.ToolTip>
+                </Button>
             </StackPanel>
         </Grid>
 
