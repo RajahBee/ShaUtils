@@ -431,6 +431,36 @@ public partial class MainWindow : Window
     {
         ".tibx", ".mrimg", ".vhd", ".vhdx", ".vmdk", ".vdi"
     };
+
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="directoryPath"/> is a drive or volume root (for example, <c>C:\</c>).
+    /// </summary>
+    /// <param name="directoryPath">Directory path to test.</param>
+    /// <returns><see langword="true"/> if <paramref name="directoryPath"/> matches its path root; otherwise <see langword="false"/>.</returns>
+    private static bool IsDriveRoot(string directoryPath)
+    {
+        string? root = Path.GetPathRoot(directoryPath);
+        return !string.IsNullOrEmpty(root)
+            && string.Equals(
+                Path.TrimEndingDirectorySeparator(directoryPath),
+                Path.TrimEndingDirectorySeparator(root),
+                StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Determines whether a checked tree node is an eligible data file for hashing, verification, or entry counting.
+    /// </summary>
+    /// <param name="item">Checked tree node returned by <see cref="GetCheckedItems"/>.</param>
+    /// <param name="skipLargeFiles"><see langword="true"/> to exclude virtualization and backup image extensions in <see cref="LargeFileExtensions"/>.</param>
+    /// <returns><see langword="true"/> if <paramref name="item"/> should be processed; otherwise <see langword="false"/>.</returns>
+    private static bool IsEligibleCheckedFile(FileSystemItem item, bool skipLargeFiles)
+    {
+        return !item.IsDirectory
+            && !item.FullPath.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase)
+            && !ExcludedFileNames.Contains(item.Name)
+            && (!skipLargeFiles || !LargeFileExtensions.Contains(Path.GetExtension(item.Name)));
+    }
+
     private readonly bool _isInitializingThemeSelector;
     private readonly string _baseTitle = "ShaUtils";
     private CancellationTokenSource? _shaCountCts;
@@ -815,10 +845,11 @@ public partial class MainWindow : Window
 
             string shaFileName = GetExpectedShaFileName(currentDir);
             bool foundShaInCurrentDir = false;
+            bool isRootDir = IsDriveRoot(currentDir);
 
             try
             {
-                // Return only non-excluded, non-reparse subdirectories to avoid allocating strings for skipped files.
+                // Return only non-reparse subdirectories (skipping ExcludedFolderNames only at drive roots) to avoid allocating strings for skipped files.
                 var dirEntries = new FileSystemEnumerable<string>(
                     currentDir,
                     static (ref entry) => entry.ToFullPath(),
@@ -847,7 +878,7 @@ public partial class MainWindow : Window
                             return false;
                         }
 
-                        if (excludedFolderLookup.Contains(entry.FileName))
+                        if (isRootDir && excludedFolderLookup.Contains(entry.FileName))
                         {
                             TryReportProgress();
                             return false;
@@ -1234,6 +1265,7 @@ public partial class MainWindow : Window
         CancelExistingShaCountScan();
         bool makeHidden = NewFileActionComboBox.SelectedIndex == 0;
         bool skipExistingEntries = SkipExistingShaEntriesCheckBox.IsChecked ?? false;
+        bool skipLargeFiles = SkipLargeFilesCheckBox.IsChecked ?? false;
         IProgress<ProgressReport> progress = new Progress<ProgressReport>(report =>
         {
             switch (report.Type)
@@ -1309,7 +1341,7 @@ public partial class MainWindow : Window
             gracefulToken.ThrowIfCancellationRequested();
 
             var checkedFiles = checkedItemsList
-                .Where(item => !item.IsDirectory && !item.FullPath.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase))
+                .Where(item => IsEligibleCheckedFile(item, skipLargeFiles))
                 .ToList();
             if (checkedFiles.Count == 0)
             {
@@ -1617,6 +1649,7 @@ public partial class MainWindow : Window
         int totalFilesToProcess = 0;
         long totalBytesToProcess = 0;
         long overallBytesProcessed = 0;
+        bool skipLargeFiles = SkipLargeFilesCheckBox.IsChecked ?? false;
 
         IProgress<ProgressReport> progress = new Progress<ProgressReport>(report =>
         {
@@ -1696,7 +1729,7 @@ public partial class MainWindow : Window
             List<FileSystemItem> checkedFiles =
             [
                 .. checkedItemsList
-                    .Where(item => !item.IsDirectory && !item.FullPath.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase))
+                    .Where(item => IsEligibleCheckedFile(item, skipLargeFiles))
             ];
             if (checkedFiles.Count == 0)
             {
@@ -2126,8 +2159,9 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// Scans the selected directories and reports how many files have or lack entries in their folder's
-    /// <c>.sha256</c> manifest, along with the number of checked folders and existing <c>.sha256</c> files,
-    /// using the built-in progress bar, parallel manifest reads, and live cancellation.
+    /// <c>.sha256</c> manifest, along with the number of checked folders with files, folders without files
+    /// (empty or subfolder-only), and existing <c>.sha256</c> files, using the built-in progress bar,
+    /// parallel manifest reads, and live cancellation.
     /// </summary>
     private async void CountEntriesButton_Click(object sender, RoutedEventArgs e)
     {
@@ -2135,6 +2169,7 @@ public partial class MainWindow : Window
         _cancellationTokenSource = new CancellationTokenSource();
         var token = _cancellationTokenSource.Token;
         var stopwatch = Stopwatch.StartNew();
+        bool skipLargeFiles = SkipLargeFilesCheckBox.IsChecked ?? false;
 
         try
         {
@@ -2163,7 +2198,7 @@ public partial class MainWindow : Window
             token.ThrowIfCancellationRequested();
 
             var checkedFiles = checkedItemsList
-                .Where(item => !item.IsDirectory && !item.FullPath.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase))
+                .Where(item => IsEligibleCheckedFile(item, skipLargeFiles))
                 .ToList();
             if (checkedFiles.Count == 0)
             {
@@ -2180,6 +2215,40 @@ public partial class MainWindow : Window
                 .Select(g => (DirPath: g.Key, Files: g.ToList()))
                 .ToList();
             int totalDirs = dirGroups.Count;
+            var dirsWithFiles = new HashSet<string>(dirGroups.Select(g => g.DirPath), StringComparer.OrdinalIgnoreCase);
+            var checkedDirItems = checkedItemsList.Where(item => item.IsDirectory).ToList();
+            int emptyDirCount = 0;
+            int subfolderOnlyDirCount = 0;
+            foreach (FileSystemItem dirItem in checkedDirItems)
+            {
+                if (dirsWithFiles.Contains(dirItem.FullPath))
+                {
+                    continue;
+                }
+
+                if (dirItem.Children.Any(c => c.IsDirectory))
+                {
+                    subfolderOnlyDirCount++;
+                }
+                else
+                {
+                    emptyDirCount++;
+                }
+            }
+
+            int dirsWithoutFilesCount = emptyDirCount + subfolderOnlyDirCount;
+            string? noFileFoldersLine = null;
+            if (checkedDirItems.Count > 0)
+            {
+                noFileFoldersLine = dirsWithoutFilesCount == 0
+                    ? "Folders without files: 0"
+                    : emptyDirCount > 0 && subfolderOnlyDirCount > 0
+                        ? $"Folders without files: {dirsWithoutFilesCount:N0} ({emptyDirCount:N0} empty, {subfolderOnlyDirCount:N0} containing only subfolders — no .sha256 files in these)"
+                        : emptyDirCount > 0
+                            ? $"Folders without files: {emptyDirCount:N0} (empty — no .sha256 files are created in empty folders)"
+                            : $"Folders without files: {subfolderOnlyDirCount:N0} (subfolders only — no .sha256 files are created in folders without files)";
+            }
+
             int workerThreads = GetSelectedThreadCountClamped();
 
             UpdateDirectoryCheckProgress(0, totalDirs, $"Checking .sha256 files: 0 / {totalDirs:N0} directories (0 with entry, 0 without)");
@@ -2253,14 +2322,20 @@ public partial class MainWindow : Window
             string fileUnit = checkedFiles.Count == 1 ? "file" : "files";
             string folderUnit = totalDirs == 1 ? "folder" : "folders";
             string shaFileUnit = shaFilesChecked == 1 ? ".sha256 file" : ".sha256 files";
-            LogMessage($"Counting complete. Total files checked: {checkedFiles.Count:N0} across {totalDirs:N0} {folderUnit} ({shaFilesChecked:N0} {shaFileUnit} checked).");
+            LogMessage($"Counting complete. Total files checked: {checkedFiles.Count:N0} across {totalDirs:N0} {folderUnit} with files ({shaFilesChecked:N0} {shaFileUnit} checked).");
+            if (noFileFoldersLine != null)
+            {
+                LogMessage($"{noFileFoldersLine}.");
+            }
+
             LogMessage($"Files WITH a .sha256 entry: {filesWithEntry:N0}");
             LogMessage($"Files WITHOUT a .sha256 entry: {filesWithoutEntry:N0}");
 
             // Restore the TreeView before displaying the summary dialog.
             SetUiForOperationState(false);
 
-            string message = $"Counting complete for {checkedFiles.Count:N0} selected {fileUnit} across {totalDirs:N0} {folderUnit} ({shaFilesChecked:N0} {shaFileUnit} checked).\n\n" +
+            string noFileFoldersDialogLine = noFileFoldersLine != null ? $"\n{noFileFoldersLine}." : string.Empty;
+            string message = $"Counting complete for {checkedFiles.Count:N0} selected {fileUnit} across {totalDirs:N0} {folderUnit} with files ({shaFilesChecked:N0} {shaFileUnit} checked).{noFileFoldersDialogLine}\n\n" +
                              $"Files with a .sha256 entry: {filesWithEntry:N0}\n" +
                              $"Files without a .sha256 entry: {filesWithoutEntry:N0}\n\n" +
                              "IMPORTANT: This operation did NOT verify the hash values. It only checked for the presence of an entry in the corresponding .sha256 file.";
@@ -3567,7 +3642,8 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// Lazily populates child directory and file nodes for <paramref name="fsi"/> using a single-pass
-    /// OS enumeration so reparse points are skipped and file sizes are captured without extra syscalls.
+    /// OS enumeration so reparse points, root-level excluded folders, and excluded system files are skipped
+    /// and file sizes are captured without extra syscalls.
     /// </summary>
     /// <param name="fsi">The directory tree node being expanded.</param>
     /// <param name="token">Cancellation token used to abort enumeration.</param>
@@ -3598,6 +3674,10 @@ public partial class MainWindow : Window
                         ReturnSpecialDirectories = false
                     };
 
+                    bool isRootDir = IsDriveRoot(fsi.FullPath);
+                    var excludedFolderLookup = ExcludedFolderNames.GetAlternateLookup<ReadOnlySpan<char>>();
+                    var excludedFileLookup = ExcludedFileNames.GetAlternateLookup<ReadOnlySpan<char>>();
+
                     var entries = new FileSystemEnumerable<(string Name, string FullPath, bool IsDirectory, long Length)>(
                         fsi.FullPath,
                         static (ref entry) => (entry.FileName.ToString(), entry.ToFullPath(), entry.IsDirectory, entry.IsDirectory ? 0L : entry.Length),
@@ -3606,7 +3686,10 @@ public partial class MainWindow : Window
                         ShouldIncludePredicate = (ref entry) =>
                         {
                             token.ThrowIfCancellationRequested();
-                            return !entry.IsDirectory || (entry.Attributes & FileAttributes.ReparsePoint) == 0;
+                            return entry.IsDirectory
+                                ? (entry.Attributes & FileAttributes.ReparsePoint) == 0
+                                    && (!isRootDir || !excludedFolderLookup.Contains(entry.FileName))
+                                : !excludedFileLookup.Contains(entry.FileName);
                         }
                     };
 
@@ -3687,8 +3770,7 @@ public partial class MainWindow : Window
     {
         try
         {
-            bool skipLargeFiles = Application.Current.Dispatcher.Invoke(() => SkipLargeFilesCheckBox.IsChecked ?? false);
-            List<FileSystemNodeData> rawDataRoots = await Task.Run(() => BuildDriveData(drivePath, skipLargeFiles));
+            List<FileSystemNodeData> rawDataRoots = await Task.Run(() => BuildDriveData(drivePath));
 
             ObservableCollection<FileSystemItem> uiTreeRoots = [];
             Dictionary<string, FileSystemItem> uiNodes = new(StringComparer.OrdinalIgnoreCase);
@@ -3771,7 +3853,7 @@ public partial class MainWindow : Window
         return uiItem;
     }
 
-    private List<FileSystemNodeData> BuildDriveData(string drivePath, bool skipLargeFiles)
+    private List<FileSystemNodeData> BuildDriveData(string drivePath)
     {
         var rootDataNodes = new List<FileSystemNodeData>();
         var allDataNodes = new Dictionary<string, FileSystemNodeData>(StringComparer.OrdinalIgnoreCase);
@@ -3789,7 +3871,7 @@ public partial class MainWindow : Window
             };
             allDataNodes[drivePath] = driveNode;
             rootDataNodes.Add(driveNode);
-            PopulateDirectoryData(drivePath, driveNode, allDataNodes, skipLargeFiles);
+            PopulateDirectoryData(drivePath, driveNode, allDataNodes);
         }
         else
         {
@@ -3800,13 +3882,13 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// Populates child directory and file metadata under <paramref name="currentPath"/> in a single OS
-    /// enumeration pass, capturing file sizes while skipping excluded folders, reparse points, and excluded files.
+    /// enumeration pass, capturing file sizes while skipping reparse points, root-level excluded folders,
+    /// and excluded system files.
     /// </summary>
     /// <param name="currentPath">Directory path to enumerate.</param>
     /// <param name="parentDataNode">Parent tree data node receiving discovered child nodes.</param>
     /// <param name="allDataNodes">Path-keyed lookup of all constructed tree nodes.</param>
-    /// <param name="skipLargeFiles"><see langword="true"/> to exclude virtualization and backup image extensions.</param>
-    private void PopulateDirectoryData(string currentPath, FileSystemNodeData parentDataNode, Dictionary<string, FileSystemNodeData> allDataNodes, bool skipLargeFiles)
+    private void PopulateDirectoryData(string currentPath, FileSystemNodeData parentDataNode, Dictionary<string, FileSystemNodeData> allDataNodes)
     {
         List<(string Name, string FullPath)> dirs = [];
         List<(string Name, string FullPath, long Length)> files = [];
@@ -3821,9 +3903,9 @@ public partial class MainWindow : Window
                 ReturnSpecialDirectories = false
             };
 
+            bool isRootDir = IsDriveRoot(currentPath);
             var excludedFolderLookup = ExcludedFolderNames.GetAlternateLookup<ReadOnlySpan<char>>();
             var excludedFileLookup = ExcludedFileNames.GetAlternateLookup<ReadOnlySpan<char>>();
-            var largeFileExtLookup = LargeFileExtensions.GetAlternateLookup<ReadOnlySpan<char>>();
 
             var entries = new FileSystemEnumerable<(string Name, string FullPath, bool IsDirectory, long Length)>(
                 currentPath,
@@ -3833,9 +3915,8 @@ public partial class MainWindow : Window
                 ShouldIncludePredicate = (ref entry) =>
                     entry.IsDirectory
                         ? (entry.Attributes & FileAttributes.ReparsePoint) == 0
-                            && !excludedFolderLookup.Contains(entry.FileName)
+                            && (!isRootDir || !excludedFolderLookup.Contains(entry.FileName))
                         : !excludedFileLookup.Contains(entry.FileName)
-                            && (!skipLargeFiles || !largeFileExtLookup.Contains(Path.GetExtension(entry.FileName)))
             };
 
             foreach (var entry in entries)
@@ -3889,7 +3970,7 @@ public partial class MainWindow : Window
             parentDataNode.ChildrenData.Add(dirNode);
             if (dirNode.ShouldBeExpanded)
             {
-                PopulateDirectoryData(dirPath, dirNode, allDataNodes, skipLargeFiles);
+                PopulateDirectoryData(dirPath, dirNode, allDataNodes);
             }
         }
 
@@ -4410,12 +4491,13 @@ public partial class MainWindow : Window
             // 2. Process subdirectories in currentDir
             try
             {
+                bool isRootDir = IsDriveRoot(currentDir);
                 var subDirs = Directory.GetDirectories(currentDir);
                 foreach (var subDir in subDirs)
                 {
                     token.ThrowIfCancellationRequested();
                     string dirName = Path.GetFileName(subDir);
-                    if (ExcludedFolderNames.Contains(dirName))
+                    if (isRootDir && ExcludedFolderNames.Contains(dirName))
                     {
                         continue;
                     }
