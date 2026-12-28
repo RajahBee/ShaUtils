@@ -101,6 +101,7 @@ public class ProgressReport
     public string StatusText { get; set; } = string.Empty;
     // For StatusMessage
     public string Message { get; set; } = string.Empty;
+    public bool IsBold { get; set; }
 }
 
 
@@ -1611,7 +1612,7 @@ public partial class MainWindow : Window
             stopwatch.Stop();
             if (totalBytesHashed > 0)
             {
-                LogMessageBold(FormatThroughputSummary(totalBytesHashed, _totalFilesProcessed, hashingStopwatch.Elapsed));
+                LogMessageBold(FormatThroughputSummary(totalBytesHashed, hashingStopwatch.Elapsed));
             }
             LogMessage($"Total elapsed time: {FormatElapsed(stopwatch.Elapsed)}");
             bool shouldRefreshShaCount = _activeCreateTracker != null || !baselineShaCount.HasValue;
@@ -1694,6 +1695,7 @@ public partial class MainWindow : Window
         int totalMatches = 0;
         var hashingStopwatch = new Stopwatch();
         long totalBytesHashed = 0;
+        bool throughputLogged = false;
         var mismatchDetails = new ConcurrentBag<string>();
         var missingFromShaDetails = new ConcurrentBag<string>();
         var missingOnDiskDetails = new ConcurrentBag<string>();
@@ -1902,6 +1904,12 @@ public partial class MainWindow : Window
             ReportErrors("Missing from .sha256", missingFromShaDetails);
             ReportErrors("Missing on Disk", missingOnDiskDetails);
 
+            if (totalBytesHashed > 0)
+            {
+                LogMessageBold(FormatThroughputSummary(totalBytesHashed, hashingStopwatch.Elapsed));
+                throughputLogged = true;
+            }
+
             if (totalMismatches == 0 && totalMissingFromSha == 0 && totalMissingOnDisk == 0)
             {
                 LogMessage("Successful comparison. No errors.");
@@ -1982,9 +1990,9 @@ public partial class MainWindow : Window
         {
             hashingStopwatch.Stop();
             stopwatch.Stop();
-            if (totalBytesHashed > 0)
+            if (!throughputLogged && totalBytesHashed > 0)
             {
-                LogMessageBold(FormatThroughputSummary(totalBytesHashed, _totalFilesProcessed, hashingStopwatch.Elapsed));
+                LogMessageBold(FormatThroughputSummary(totalBytesHashed, hashingStopwatch.Elapsed));
             }
             LogMessage($"Total elapsed time: {FormatElapsed(stopwatch.Elapsed)}");
             SetUiForOperationState(false);
@@ -2451,6 +2459,7 @@ public partial class MainWindow : Window
             var stopwatch = new Stopwatch();
             var hashingStopwatch = new Stopwatch();
             long totalBytesHashed = 0;
+            bool throughputLogged = false;
             int compareTotalItems = 0;
             long compareTotalBytes = 0;
             string compareItemUnit = "files compared";
@@ -2496,7 +2505,7 @@ public partial class MainWindow : Window
                         }
                         break;
                     case ProgressReport.ReportType.StatusMessage:
-                        LogMessage(report.Message);
+                        LogMessage(report.Message, bold: report.IsBold);
                         break;
                 }
             });
@@ -2865,6 +2874,17 @@ public partial class MainWindow : Window
                         progress.Report(new ProgressReport { Type = ProgressReport.ReportType.StatusMessage, Message = $"Only in Folder A: {onlyInA.Count}" });
                         progress.Report(new ProgressReport { Type = ProgressReport.ReportType.StatusMessage, Message = $"Only in Folder B: {onlyInB.Count}" });
 
+                        if (totalBytesHashed > 0)
+                        {
+                            progress.Report(new ProgressReport
+                            {
+                                Type = ProgressReport.ReportType.StatusMessage,
+                                Message = FormatThroughputSummary(totalBytesHashed, hashingStopwatch.Elapsed),
+                                IsBold = true
+                            });
+                            throughputLogged = true;
+                        }
+
                         if (mismatchesCrc.IsEmpty && onlyInA.Count == 0 && onlyInB.Count == 0)
                         {
                             progress.Report(new ProgressReport { Type = ProgressReport.ReportType.StatusMessage, Message = "Successful comparison. No errors." });
@@ -3202,6 +3222,17 @@ public partial class MainWindow : Window
                         progress.Report(new ProgressReport { Type = ProgressReport.ReportType.StatusMessage, Message = $"Only in Folder A: {onlyInA.Count}" });
                         progress.Report(new ProgressReport { Type = ProgressReport.ReportType.StatusMessage, Message = $"Only in Folder B: {onlyInB.Count}" });
 
+                        if (totalBytesHashed > 0)
+                        {
+                            progress.Report(new ProgressReport
+                            {
+                                Type = ProgressReport.ReportType.StatusMessage,
+                                Message = FormatThroughputSummary(totalBytesHashed, hashingStopwatch.Elapsed),
+                                IsBold = true
+                            });
+                            throughputLogged = true;
+                        }
+
                         bool hasStaleShaEntries = (auditA?.OrphanCount ?? 0) > 0 || (auditB?.OrphanCount ?? 0) > 0;
                         if (mismatchesSha.IsEmpty && onlyInA.Count == 0 && onlyInB.Count == 0 && !hasStaleShaEntries)
                         {
@@ -3287,9 +3318,9 @@ public partial class MainWindow : Window
             {
                 hashingStopwatch.Stop();
                 stopwatch.Stop();
-                if (totalBytesHashed > 0)
+                if (!throughputLogged && totalBytesHashed > 0)
                 {
-                    LogMessageBold(FormatThroughputSummary(totalBytesHashed, _compareProcessedCount, hashingStopwatch.Elapsed));
+                    LogMessageBold(FormatThroughputSummary(totalBytesHashed, hashingStopwatch.Elapsed));
                 }
                 LogMessage($"Total elapsed time: {FormatElapsed(stopwatch.Elapsed)}");
                 SetUiForOperationState(false);
@@ -3524,18 +3555,16 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Formats a summary line reporting total bytes processed, average throughput, and file rate.
+    /// Formats a summary line reporting average byte throughput, total bytes hashed, and hashing duration.
     /// </summary>
     /// <param name="totalBytes">Total bytes successfully hashed.</param>
-    /// <param name="fileCount">Total files or pairs processed during the hashing phase.</param>
     /// <param name="elapsed">Elapsed duration of the hashing phase.</param>
     /// <returns>A formatted throughput summary string for the status log.</returns>
-    private static string FormatThroughputSummary(long totalBytes, int fileCount, TimeSpan elapsed)
+    private static string FormatThroughputSummary(long totalBytes, TimeSpan elapsed)
     {
         double seconds = Math.Max(0.001, elapsed.TotalSeconds);
-        double bytesPerSec = totalBytes / seconds;
-        double filesPerSec = fileCount / seconds;
-        return $"Total data hashed: {FormatFileSize(totalBytes)} | Average speed: {FormatFileSize((long)Math.Round(bytesPerSec))}/s ({filesPerSec:F1} files/s)";
+        long bytesPerSec = (long)Math.Round(totalBytes / seconds);
+        return $"Average throughput: {FormatFileSize(bytesPerSec)}/s ({FormatFileSize(totalBytes)} in {FormatElapsed(elapsed)})";
     }
 
     internal static string FormatTimeSpan(TimeSpan t)

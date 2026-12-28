@@ -131,8 +131,7 @@ public partial class VerifyResultsDialog : Window
         {
             double seconds = Math.Max(0.001, hashingElapsed.TotalSeconds);
             long bytesPerSec = (long)Math.Round(totalBytesHashed / seconds);
-            double filesPerSec = totalVerified / seconds;
-            sb.AppendLine($"Throughput:   {MainWindow.FormatFileSize(totalBytesHashed)} in {MainWindow.FormatElapsed(totalElapsed)} ({MainWindow.FormatFileSize(bytesPerSec)}/s • {filesPerSec:F1} files/s)");
+            sb.AppendLine($"Throughput:   {MainWindow.FormatFileSize(bytesPerSec)}/s ({MainWindow.FormatFileSize(totalBytesHashed)} in {MainWindow.FormatElapsed(hashingElapsed)})");
         }
         else
         {
