@@ -32,6 +32,7 @@
     <SolidColorBrush x:Key="LogErrorBrush" Color="#8C0F0F"/>
     <SolidColorBrush x:Key="LogSuccessBrush" Color="#004D4D"/>
     <SolidColorBrush x:Key="LogWarningBrush" Color="#5C3B00"/>
+    <SolidColorBrush x:Key="FolderIconBrush" Color="#7A4E1D"/>
     <SolidColorBrush x:Key="CancelActiveBrush" Color="#F2C94C"/>
     <SolidColorBrush x:Key="CancelActiveTextBrush" Color="#1E150C"/>
 </ResourceDictionary>

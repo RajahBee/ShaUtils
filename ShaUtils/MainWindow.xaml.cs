@@ -124,6 +124,12 @@ public class FileSystemItem : DependencyObject
     public ObservableCollection<FileSystemItem> Children { get; set; }
     public bool IsDirectory { get; set; }
     public long FileSize { get; set; }
+
+    /// <summary>
+    /// Gets the formatted file size label for file nodes, or an empty string for directory nodes.
+    /// </summary>
+    public string FormattedFileSize => IsDirectory ? string.Empty : MainWindow.FormatFileSize(FileSize);
+
     public bool HasDummyChild { get; set; }
 
     public bool? IsChecked { get => (bool?)GetValue(IsCheckedProperty); set => SetValue(IsCheckedProperty, value); }
@@ -159,7 +165,7 @@ public class FileSystemItem : DependencyObject
         try
         {
             bool? newValue = (bool?)e.NewValue;
-            if (newValue.HasValue && MainWindow.AutoSelectDescendants)
+            if (newValue.HasValue)
             {
                 var stack = new Stack<FileSystemItem>(item.Children);
                 while (stack.Count > 0)
@@ -235,6 +241,59 @@ public class FileSystemItem : DependencyObject
             IsUpdatingParentCheckState = false;
         }
     }
+
+    /// <summary>
+    /// Toggles only the direct file children of this directory without modifying any subdirectory
+    /// subtrees, then refreshes this node's and its ancestors' indeterminate/checked states.
+    /// </summary>
+    /// <returns>
+    /// <see langword="true"/> if direct files were checked, <see langword="false"/> if they were unchecked,
+    /// or <see langword="null"/> if this directory contains no direct files.
+    /// </returns>
+    internal bool? ToggleDirectFilesOnly()
+    {
+        List<FileSystemItem> directFiles = [.. Children.Where(c => !c.IsDirectory)];
+        if (directFiles.Count == 0)
+        {
+            return null;
+        }
+
+        // Check all direct files if any are unchecked or indeterminate; otherwise uncheck them all.
+        bool targetState = directFiles.Any(f => f.IsChecked != true);
+
+        _isUpdatingCheckState = true;
+        using IDisposable? waitCursor = MainWindow.IsProgrammaticallyUpdatingTree ? null : MainWindow.EnterWaitCursor();
+        try
+        {
+            foreach (FileSystemItem file in directFiles)
+            {
+                if (file.IsChecked != targetState)
+                {
+                    file.IsChecked = targetState;
+                }
+            }
+
+            UpdateParentCheckState();
+
+            FileSystemItem? parent = Parent;
+            while (parent != null)
+            {
+                parent.UpdateParentCheckState();
+                parent = parent.Parent;
+            }
+        }
+        finally
+        {
+            _isUpdatingCheckState = false;
+        }
+
+        if (!MainWindow.IsProgrammaticallyUpdatingTree)
+        {
+            CheckStateChanged?.Invoke();
+        }
+
+        return targetState;
+    }
 }
 
 public partial class MainWindow : Window
@@ -280,7 +339,7 @@ public partial class MainWindow : Window
     private readonly IEnumerable<string> _initialPaths;
     private readonly HashSet<string> _explicitlySelectedPaths;
     private bool _isInitialLoadComplete;
-    public static bool AutoSelectDescendants { get; set; } = true;
+    private bool _isRightClickToggling;
 
     private CancellationTokenSource? _cancellationTokenSource;
     private CancellationTokenSource? _forceCancellationTokenSource;
@@ -501,9 +560,6 @@ public partial class MainWindow : Window
         {
             InitializeStartMenuButton();
             FileSystemItem.CheckStateChanged += OnTreeCheckStateChanged;
-            AutoSelectDescendants = AutoSelectDescendantsCheckBox.IsChecked ?? true;
-            AutoSelectDescendantsCheckBox.Checked += AutoSelectDescendantsCheckBox_Checked;
-            AutoSelectDescendantsCheckBox.Unchecked += AutoSelectDescendantsCheckBox_Unchecked;
 
             InitializeThreadCountComboBox();
 
@@ -596,9 +652,40 @@ public partial class MainWindow : Window
     /// <param name="e">Window close event data.</param>
     protected override void OnClosed(EventArgs e)
     {
+        DismissRightClickNotice();
         FileSystemItem.CheckStateChanged -= OnTreeCheckStateChanged;
         CancelExistingShaCountScan();
         base.OnClosed(e);
+    }
+
+    /// <summary>
+    /// Dismisses any open right-click notice popup when the window loses focus so it cannot stay orphaned over other apps.
+    /// </summary>
+    /// <param name="e">Event arguments.</param>
+    protected override void OnDeactivated(EventArgs e)
+    {
+        DismissRightClickNotice();
+        base.OnDeactivated(e);
+    }
+
+    /// <summary>
+    /// Dismisses any open right-click notice popup when the window is moved so it does not lag behind its anchor checkbox.
+    /// </summary>
+    /// <param name="e">Event arguments.</param>
+    protected override void OnLocationChanged(EventArgs e)
+    {
+        DismissRightClickNotice();
+        base.OnLocationChanged(e);
+    }
+
+    /// <summary>
+    /// Dismisses any open right-click notice popup when the window is resized so it stays aligned with the layout.
+    /// </summary>
+    /// <param name="sizeInfo">Size change details.</param>
+    protected override void OnRenderSizeChanged(SizeChangedInfo sizeInfo)
+    {
+        DismissRightClickNotice();
+        base.OnRenderSizeChanged(sizeInfo);
     }
 
     private void OnTreeCheckStateChanged()
@@ -921,6 +1008,7 @@ public partial class MainWindow : Window
     /// <param name="selectedDrive">The drive selected in <see cref="DriveSelectComboBox"/>.</param>
     private async Task LoadSelectedDriveAsync(DriveInfo selectedDrive)
     {
+        DismissRightClickNotice();
         CancelExistingShaCountScan();
         _lastExistingShaCount = null;
         ExistingShaActionsHeaderItem.Content = "Existing .sha256 file actions (none selected)";
@@ -1200,6 +1288,7 @@ public partial class MainWindow : Window
     {
         if (isRunning)
         {
+            DismissRightClickNotice();
             CancelExistingShaCountScan();
             DriveSelectComboBox.IsEnabled = false;
             ThreadCountComboBox.IsEnabled = false;
@@ -3946,7 +4035,8 @@ public partial class MainWindow : Window
                 FullPath = drivePath,
                 IsDirectory = true,
                 IsExplicitlySelected = _explicitlySelectedPaths.Contains(normalizedDrivePath),
-                ShouldBeExpanded = _explicitlySelectedPaths.Any(p => p.StartsWith(normalizedDrivePath + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) || _explicitlySelectedPaths.Contains(normalizedDrivePath)
+                // Only one drive is shown at a time, so start with its root folder expanded.
+                ShouldBeExpanded = true
             };
             allDataNodes[drivePath] = driveNode;
             rootDataNodes.Add(driveNode);
@@ -4082,8 +4172,109 @@ public partial class MainWindow : Window
         item.UpdateParentCheckState();
     }
 
-    private void AutoSelectDescendantsCheckBox_Checked(object sender, RoutedEventArgs e) { AutoSelectDescendants = true; LogMessage("Automatic selection/deselection of descendants is ON."); }
-    private void AutoSelectDescendantsCheckBox_Unchecked(object sender, RoutedEventArgs e) { AutoSelectDescendants = false; LogMessage("Automatic selection/deselection of descendants is OFF."); }
+    /// <summary>
+    /// Handles right-clicking a tree node checkbox: for directories, loads immediate children if needed
+    /// and toggles only direct files in that folder (excluding subfolders); for files, toggles the file.
+    /// </summary>
+    /// <param name="sender">The <see cref="CheckBox"/> that received the right-click.</param>
+    /// <param name="e">Mouse button event arguments.</param>
+    private async void TreeCheckBox_MouseRightButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is not CheckBox { DataContext: FileSystemItem fsi } checkBox)
+        {
+            return;
+        }
+
+        e.Handled = true;
+        if (_isRightClickToggling)
+        {
+            return;
+        }
+
+        if (!fsi.IsDirectory)
+        {
+            DismissRightClickNotice();
+            fsi.IsChecked = fsi.IsChecked != true;
+            return;
+        }
+
+        _isRightClickToggling = true;
+        using IDisposable waitCursor = EnterWaitCursor();
+        try
+        {
+            if (fsi.HasDummyChild)
+            {
+                await LoadChildrenOnDemand(fsi, CancellationToken.None);
+            }
+
+            bool? result = fsi.ToggleDirectFilesOnly();
+            if (result is null)
+            {
+                string message = fsi.Children.Any(c => c.IsDirectory)
+                    ? $"'{fsi.Name}' has no direct files (contains only subfolders).\nLeft-click its checkbox to include all subfolders."
+                    : $"'{fsi.Name}' is empty — there are no files to select.";
+                ShowRightClickNotice(checkBox, message);
+            }
+            else
+            {
+                DismissRightClickNotice();
+            }
+        }
+        finally
+        {
+            _isRightClickToggling = false;
+        }
+    }
+
+    /// <summary>
+    /// Displays the themed <see cref="RightClickNoticePopup"/> anchored below <paramref name="target"/>
+    /// with an explicit OK button so the message remains visible until the user dismisses it.
+    /// </summary>
+    /// <param name="target">The tree checkbox that triggered the notice.</param>
+    /// <param name="message">Explanation shown inside the popup.</param>
+    private void ShowRightClickNotice(UIElement target, string message)
+    {
+        RightClickNoticePopup.IsOpen = false;
+        RightClickNoticePopup.PlacementTarget = target;
+        RightClickNoticeText.Text = message;
+        RightClickNoticePopup.IsOpen = true;
+        RightClickNoticeOkButton.Focus();
+    }
+
+    /// <summary>
+    /// Closes <see cref="RightClickNoticePopup"/> if it is currently open.
+    /// </summary>
+    private void DismissRightClickNotice()
+    {
+        if (RightClickNoticePopup.IsOpen)
+        {
+            RightClickNoticePopup.IsOpen = false;
+        }
+    }
+
+    /// <summary>
+    /// Handles clicking the OK button inside <see cref="RightClickNoticePopup"/>.
+    /// </summary>
+    /// <param name="sender">The OK button.</param>
+    /// <param name="e">Routed click event arguments.</param>
+    private void RightClickNoticeOkButton_Click(object sender, RoutedEventArgs e)
+    {
+        DismissRightClickNotice();
+    }
+
+    /// <summary>
+    /// Allows pressing Escape to dismiss <see cref="RightClickNoticePopup"/> without affecting the main window.
+    /// </summary>
+    /// <param name="sender">The notice popup.</param>
+    /// <param name="e">Keyboard event arguments.</param>
+    private void RightClickNoticePopup_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape)
+        {
+            DismissRightClickNotice();
+            e.Handled = true;
+        }
+    }
 
     private void CopyAllToClipboard_Click(object sender, RoutedEventArgs e)
     {
