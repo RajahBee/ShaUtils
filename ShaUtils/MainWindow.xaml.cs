@@ -1697,7 +1697,8 @@ public partial class MainWindow : Window
         long totalBytesHashed = 0;
         bool throughputLogged = false;
         var mismatchDetails = new ConcurrentBag<string>();
-        var missingFromShaDetails = new ConcurrentBag<string>();
+        var readErrorDetails = new ConcurrentBag<string>();
+        var withoutShaEntryDetails = new ConcurrentBag<string>();
         var missingOnDiskDetails = new ConcurrentBag<string>();
         try
         {
@@ -1747,7 +1748,7 @@ public partial class MainWindow : Window
             totalBytesToProcess = checkedFiles.Sum(f => f.FileSize);
 
             UpdateOverallProgress(0, totalFilesToProcess, "files verified", 0, totalBytesToProcess, showByteProgress: true);
-            LogMessage($"Found {totalFilesToProcess:N0} files ({FormatFileSize(totalBytesToProcess)}) to verify. Using {workerThreads} worker threads.");
+            LogMessage($"Found {totalFilesToProcess:N0} selected files ({FormatFileSize(totalBytesToProcess)}) to check. Using {workerThreads} worker threads.");
             var fileQueue = new ConcurrentQueue<FileSystemItem>(checkedFiles);
 
             var consumerTasks = new List<Task>();
@@ -1834,22 +1835,23 @@ public partial class MainWindow : Window
                                         }
                                         else
                                         {
-                                            mismatchDetails.Add($"{fileItem.FullPath} (Hash mismatch)");
+                                            mismatchDetails.Add(fileItem.FullPath);
                                         }
                                     }
                                     else
                                     {
-                                        missingOnDiskDetails.Add($"{fileItem.FullPath} (File not found but in .sha256)");
+                                        missingOnDiskDetails.Add(fileItem.FullPath);
                                     }
                                 }
                                 else
                                 {
-                                    missingFromShaDetails.Add($"{fileItem.FullPath} (Not found in .sha256 file)");
+                                    withoutShaEntryDetails.Add(fileItem.FullPath);
                                 }
                             }
                             catch (Exception fileEx) when (fileEx is not OperationCanceledException)
                             {
-                                mismatchDetails.Add($"{fileItem.FullPath}: {fileEx.Message}");
+                                // Track I/O and access errors separately so they do not inflate hash mismatches.
+                                readErrorDetails.Add($"{fileItem.FullPath}: {fileEx.Message}");
                             }
                             finally
                             {
@@ -1888,21 +1890,35 @@ public partial class MainWindow : Window
             await Task.WhenAll(consumerTasks);
             hashingStopwatch.Stop();
             int totalMismatches = mismatchDetails.Count;
-            int totalMissingFromSha = missingFromShaDetails.Count;
+            int totalReadErrors = readErrorDetails.Count;
+            int totalWithoutShaEntry = withoutShaEntryDetails.Count;
             int totalMissingOnDisk = missingOnDiskDetails.Count;
-            bool verifySuccess = totalMismatches == 0 && totalMissingFromSha == 0 && totalMissingOnDisk == 0;
-            string verifySummary = $"Verify operation complete. Total files verified: {_totalFilesProcessed}, Matches: {totalMatches}, Mismatches: {totalMismatches}, Missing from .sha256: {totalMissingFromSha}, Missing on disk: {totalMissingOnDisk}.";
-            if (verifySuccess)
+            int totalIntegrityErrors = totalMismatches + totalReadErrors + totalMissingOnDisk;
+            int totalCheckedAgainstSha = totalMatches + totalMismatches + totalReadErrors;
+
+            string verifySummary =
+                $"Verify complete. Selected: {_totalFilesProcessed:N0} | " +
+                $"Checked against .sha256: {totalCheckedAgainstSha:N0} (Matched: {totalMatches:N0}, Hash mismatches: {totalMismatches:N0}, Read errors: {totalReadErrors:N0}) | " +
+                $"Without .sha256 entry: {totalWithoutShaEntry:N0} | Missing on disk: {totalMissingOnDisk:N0}.";
+
+            // Use a 3-tier outcome: green when all files match, amber when only uncovered files exist, red for integrity errors.
+            if (totalIntegrityErrors == 0 && totalWithoutShaEntry == 0)
             {
                 LogMessage(verifySummary, "LogSuccessBrush", bold: true);
+            }
+            else if (totalIntegrityErrors == 0)
+            {
+                LogMessage(verifySummary, "LogWarningBrush", bold: true);
             }
             else
             {
                 LogMessage(verifySummary, "LogErrorBrush", bold: false);
             }
-            ReportErrors("Mismatched Hashes", mismatchDetails);
-            ReportErrors("Missing from .sha256", missingFromShaDetails);
-            ReportErrors("Missing on Disk", missingOnDiskDetails);
+
+            ReportLogSamples("Hash Mismatches", "HASH MISMATCH", "hash mismatches", mismatchDetails);
+            ReportLogSamples("Read Errors", "READ ERROR", "read errors", readErrorDetails);
+            ReportLogSamples("Missing on Disk", "MISSING ON DISK", "missing-on-disk entries", missingOnDiskDetails);
+            ReportLogSamples("Files without a .sha256 entry (not hashed)", "NO .SHA256 ENTRY", "files without a .sha256 entry", withoutShaEntryDetails);
 
             if (totalBytesHashed > 0)
             {
@@ -1910,9 +1926,13 @@ public partial class MainWindow : Window
                 throughputLogged = true;
             }
 
-            if (totalMismatches == 0 && totalMissingFromSha == 0 && totalMissingOnDisk == 0)
+            if (totalIntegrityErrors == 0 && totalWithoutShaEntry == 0)
             {
-                LogMessage("Successful comparison. No errors.");
+                LogMessage("Successful verification. All files matched with no errors.");
+            }
+            else if (totalIntegrityErrors == 0)
+            {
+                LogMessage($"All {totalMatches:N0} covered file(s) matched with no hash errors ({totalWithoutShaEntry:N0} file(s) had no .sha256 entry and were not hashed).");
             }
 
             string? savedLogFilePath = null;
@@ -1920,12 +1940,13 @@ public partial class MainWindow : Window
             {
                 try
                 {
-                    bool isAllGood = totalMatches == _totalFilesProcessed &&
-                                     totalMismatches == 0 &&
-                                     totalMissingFromSha == 0 &&
-                                     totalMissingOnDisk == 0;
-
-                    string status = isAllGood ? "ALL GOOD" : "ERRORS";
+                    string status = totalIntegrityErrors > 0
+                        ? "ERRORS"
+                        : totalWithoutShaEntry > 0
+                            ? "WARNINGS"
+                            : totalMatches == _totalFilesProcessed
+                                ? "ALL GOOD"
+                                : "ERRORS";
                     string dateString = DateTime.Now.ToString("yyyy-MM-dd");
                     string fileName = $"{dateString} - LastFullSHA256Verify - {status}.txt";
 
@@ -1954,7 +1975,8 @@ public partial class MainWindow : Window
                 _totalFilesProcessed,
                 totalMatches,
                 [.. mismatchDetails],
-                [.. missingFromShaDetails],
+                [.. readErrorDetails],
+                [.. withoutShaEntryDetails],
                 [.. missingOnDiskDetails],
                 totalBytesHashed,
                 hashingStopwatch.Elapsed,
@@ -1977,10 +1999,11 @@ public partial class MainWindow : Window
             {
                 LogMessage("Operation was canceled by the user.");
             }
-            int totalMismatches = mismatchDetails.Count;
-            int totalMissingFromSha = missingFromShaDetails.Count;
-            int totalMissingOnDisk = missingOnDiskDetails.Count;
-            LogMessage($"Summary: {_totalFilesProcessed} files verified, {totalMatches} matches, {totalMismatches} mismatches before cancellation.");
+            LogMessage(
+                $"Summary before cancellation: {_totalFilesProcessed:N0} processed | " +
+                $"Matched: {totalMatches:N0}, Hash mismatches: {mismatchDetails.Count:N0}, " +
+                $"Read errors: {readErrorDetails.Count:N0}, Without .sha256 entry: {withoutShaEntryDetails.Count:N0}, " +
+                $"Missing on disk: {missingOnDiskDetails.Count:N0}.");
         }
         catch (Exception ex)
         {
@@ -3609,6 +3632,33 @@ public partial class MainWindow : Window
         if (errorCount > MAX_SAMPLES)
         {
             LogMessage($"... {errorCount - MAX_SAMPLES} more {category.ToLowerInvariant()} errors.");
+        }
+    }
+
+    /// <summary>
+    /// Logs a section header and up to five sample entries with a caller-supplied item prefix,
+    /// avoiding redundant <c>ERROR</c> labeling for non-error categories such as uncovered files.
+    /// </summary>
+    /// <param name="sectionHeader">Human-readable section title shown in the header line.</param>
+    /// <param name="itemPrefix">Uppercase or label prefix prepended to each sample entry line.</param>
+    /// <param name="moreLabel">Plural description appended when entries exceed the sample cap.</param>
+    /// <param name="items">Entries to summarize in the status log.</param>
+    private void ReportLogSamples(string sectionHeader, string itemPrefix, string moreLabel, ConcurrentBag<string> items)
+    {
+        if (items.IsEmpty)
+        {
+            return;
+        }
+
+        const int maxSamples = 5;
+        LogMessage($"--- {sectionHeader} ({items.Count:N0} total) ---");
+        foreach (string detail in items.Take(maxSamples))
+        {
+            LogMessage($"{itemPrefix}: {detail}");
+        }
+        if (items.Count > maxSamples)
+        {
+            LogMessage($"... {items.Count - maxSamples:N0} more {moreLabel}.");
         }
     }
 

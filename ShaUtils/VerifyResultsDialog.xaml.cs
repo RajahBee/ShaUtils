@@ -24,21 +24,23 @@ public partial class VerifyResultsDialog : Window
     /// <summary>
     /// Initializes a new instance of the <see cref="VerifyResultsDialog"/> class.
     /// </summary>
-    /// <param name="totalVerified">Total number of files processed during verification.</param>
+    /// <param name="totalSelected">Total number of selected files processed during verification.</param>
     /// <param name="totalMatches">Number of files whose computed SHA-256 hash matched the stored entry.</param>
-    /// <param name="mismatches">Raw mismatch and read-error detail entries.</param>
-    /// <param name="missingFromSha">Raw entries for files present on disk but absent from their <c>.sha256</c> file.</param>
-    /// <param name="missingOnDisk">Raw entries for files listed in <c>.sha256</c> but missing on disk.</param>
+    /// <param name="mismatches">Paths of files whose computed hash differed from the stored <c>.sha256</c> entry.</param>
+    /// <param name="readErrors">Entries for files that had a <c>.sha256</c> entry but failed to read or hash.</param>
+    /// <param name="withoutShaEntry">Paths of files present on disk without a <c>.sha256</c> entry (not hashed).</param>
+    /// <param name="missingOnDisk">Paths of files listed in <c>.sha256</c> that were missing on disk during verification.</param>
     /// <param name="totalBytesHashed">Total bytes read and hashed during the verification phase.</param>
     /// <param name="hashingElapsed">Elapsed duration of the active hashing phase.</param>
     /// <param name="totalElapsed">Total elapsed wall-clock duration of the Verify operation.</param>
-    /// <param name="savedLogFilePath">Full path of the saved full-drive verification log file, or <see langword="null"/> if none was written.</param>
+    /// <param name="savedLogFilePath">Full path of the saved summary verification log file, or <see langword="null"/> if none was written.</param>
     /// <param name="initialSaveDirectory">Last directory used to save a log or report file, if any.</param>
     public VerifyResultsDialog(
-        int totalVerified,
+        int totalSelected,
         int totalMatches,
         IReadOnlyList<string> mismatches,
-        IReadOnlyList<string> missingFromSha,
+        IReadOnlyList<string> readErrors,
+        IReadOnlyList<string> withoutShaEntry,
         IReadOnlyList<string> missingOnDisk,
         long totalBytesHashed,
         TimeSpan hashingElapsed,
@@ -47,7 +49,8 @@ public partial class VerifyResultsDialog : Window
         string? initialSaveDirectory = null)
     {
         ArgumentNullException.ThrowIfNull(mismatches);
-        ArgumentNullException.ThrowIfNull(missingFromSha);
+        ArgumentNullException.ThrowIfNull(readErrors);
+        ArgumentNullException.ThrowIfNull(withoutShaEntry);
         ArgumentNullException.ThrowIfNull(missingOnDisk);
 
         InitializeComponent();
@@ -56,27 +59,37 @@ public partial class VerifyResultsDialog : Window
         _savedLogFilePath = savedLogFilePath;
         LastSavedDirectory = initialSaveDirectory;
 
-        int totalIssues = mismatches.Count + missingFromSha.Count + missingOnDisk.Count;
-        if (totalIssues == 0)
+        // 1. Classify outcome into three severity tiers: all matched, uncovered-only warnings, or integrity errors.
+        int totalIntegrityErrors = mismatches.Count + readErrors.Count + missingOnDisk.Count;
+        int totalWithoutSha = withoutShaEntry.Count;
+        if (totalIntegrityErrors == 0 && totalWithoutSha == 0)
         {
-            HeaderTextBlock.Text = "Verification Complete — No Errors";
+            HeaderTextBlock.Text = "Verification Complete — All Files Matched";
             HeaderTextBlock.SetResourceReference(ForegroundProperty, "LogSuccessBrush");
-            Title = "Verification Complete";
+            Title = "Verification Complete — All Files Matched";
+        }
+        else if (totalIntegrityErrors == 0)
+        {
+            HeaderTextBlock.Text = $"Verification Complete — All Covered Files Matched ({totalWithoutSha:N0} Without .sha256 Entry)";
+            HeaderTextBlock.SetResourceReference(ForegroundProperty, "LogWarningBrush");
+            Title = $"Verification Complete — {totalWithoutSha:N0} Without .sha256 Entry";
         }
         else
         {
-            string issueWord = totalIssues == 1 ? "Issue" : "Issues";
-            HeaderTextBlock.Text = $"Verification Complete — {totalIssues:N0} {issueWord} Found";
+            string errorWord = totalIntegrityErrors == 1 ? "Integrity Error" : "Integrity Errors";
+            string unverifiedSuffix = totalWithoutSha > 0 ? $", {totalWithoutSha:N0} Without .sha256 Entry" : string.Empty;
+            HeaderTextBlock.Text = $"Verification Complete — {totalIntegrityErrors:N0} {errorWord}{unverifiedSuffix}";
             HeaderTextBlock.SetResourceReference(ForegroundProperty, "LogErrorBrush");
-            Title = $"Verification Complete — {totalIssues:N0} {issueWord} Found";
+            Title = $"Verification Complete — {totalIntegrityErrors:N0} {errorWord}";
         }
 
-        // Keep an untruncated copy for saving to disk while capping displayed entries for UI responsiveness.
+        // 2. Keep an untruncated copy for saving to disk while capping displayed entries for UI responsiveness.
         _fullReportText = BuildReportText(
-            totalVerified,
+            totalSelected,
             totalMatches,
             mismatches,
-            missingFromSha,
+            readErrors,
+            withoutShaEntry,
             missingOnDisk,
             totalBytesHashed,
             hashingElapsed,
@@ -85,10 +98,11 @@ public partial class VerifyResultsDialog : Window
             int.MaxValue);
 
         ReportTextBox.Text = BuildReportText(
-            totalVerified,
+            totalSelected,
             totalMatches,
             mismatches,
-            missingFromSha,
+            readErrors,
+            withoutShaEntry,
             missingOnDisk,
             totalBytesHashed,
             hashingElapsed,
@@ -102,11 +116,27 @@ public partial class VerifyResultsDialog : Window
         }
     }
 
+    /// <summary>
+    /// Formats the verification summary block and grouped category lists for display or export.
+    /// </summary>
+    /// <param name="totalSelected">Total number of selected files processed.</param>
+    /// <param name="totalMatches">Number of files whose hashes matched.</param>
+    /// <param name="mismatches">Paths with hash mismatches.</param>
+    /// <param name="readErrors">Files that failed to read or hash.</param>
+    /// <param name="withoutShaEntry">Paths lacking a <c>.sha256</c> entry.</param>
+    /// <param name="missingOnDisk">Paths listed in <c>.sha256</c> but missing on disk.</param>
+    /// <param name="totalBytesHashed">Total bytes hashed across checked files.</param>
+    /// <param name="hashingElapsed">Elapsed duration of active hashing.</param>
+    /// <param name="totalElapsed">Total wall-clock elapsed duration.</param>
+    /// <param name="savedLogFilePath">Optional path to the saved drive-root summary log.</param>
+    /// <param name="maxItemsPerCategory">Maximum number of paths emitted per category.</param>
+    /// <returns>Formatted plain-text report suitable for monospace display or file export.</returns>
     private static string BuildReportText(
-        int totalVerified,
+        int totalSelected,
         int totalMatches,
         IReadOnlyList<string> mismatches,
-        IReadOnlyList<string> missingFromSha,
+        IReadOnlyList<string> readErrors,
+        IReadOnlyList<string> withoutShaEntry,
         IReadOnlyList<string> missingOnDisk,
         long totalBytesHashed,
         TimeSpan hashingElapsed,
@@ -114,56 +144,116 @@ public partial class VerifyResultsDialog : Window
         string? savedLogFilePath,
         int maxItemsPerCategory)
     {
-        int totalIssues = mismatches.Count + missingFromSha.Count + missingOnDisk.Count;
-        StringBuilder sb = new();
+        int totalIntegrityErrors = mismatches.Count + readErrors.Count + missingOnDisk.Count;
+        int totalCheckedAgainstSha = totalMatches + mismatches.Count + readErrors.Count;
 
-        if (totalIssues == 0)
-        {
-            sb.AppendLine($"Result:       All files matched ({totalMatches:N0} / {totalVerified:N0} verified, no errors)");
-        }
-        else
-        {
-            string issueWord = totalIssues == 1 ? "issue" : "issues";
-            sb.AppendLine($"Result:       {totalIssues:N0} {issueWord} found ({totalMatches:N0} / {totalVerified:N0} matched)");
-        }
+        // 1. Right-align counts across the summary block so the totals reconcile visually in Consolas.
+        string selectedText = totalSelected.ToString("N0");
+        string checkedText = totalCheckedAgainstSha.ToString("N0");
+        string withoutShaText = withoutShaEntry.Count.ToString("N0");
+        string missingDiskText = missingOnDisk.Count.ToString("N0");
+        int numWidth = Math.Max(
+            Math.Max(selectedText.Length, checkedText.Length),
+            Math.Max(withoutShaText.Length, missingDiskText.Length));
+
+        string checkedBreakdown = FormatCheckedBreakdown(totalCheckedAgainstSha, totalMatches, mismatches.Count, readErrors.Count);
+
+        StringBuilder sb = new();
+        sb.AppendLine($"{"Selected Files:",-30} {selectedText.PadLeft(numWidth)}");
+        sb.AppendLine($"{"  Checked against .sha256:",-30} {checkedText.PadLeft(numWidth)}  {checkedBreakdown}");
+        sb.AppendLine($"{"  Files without .sha256 entry:",-30} {withoutShaText.PadLeft(numWidth)}  (not hashed)");
+        sb.AppendLine($"{"  Missing on disk:",-30} {missingDiskText.PadLeft(numWidth)}");
+        sb.AppendLine();
 
         if (totalBytesHashed > 0)
         {
             double seconds = Math.Max(0.001, hashingElapsed.TotalSeconds);
             long bytesPerSec = (long)Math.Round(totalBytesHashed / seconds);
-            sb.AppendLine($"Throughput:   {MainWindow.FormatFileSize(bytesPerSec)}/s ({MainWindow.FormatFileSize(totalBytesHashed)} in {MainWindow.FormatElapsed(hashingElapsed)})");
+            sb.AppendLine($"{"Throughput:",-30} {MainWindow.FormatFileSize(bytesPerSec)}/s ({MainWindow.FormatFileSize(totalBytesHashed)} in {MainWindow.FormatElapsed(hashingElapsed)})");
         }
         else
         {
-            sb.AppendLine($"Elapsed:      {MainWindow.FormatElapsed(totalElapsed)}");
+            sb.AppendLine($"{"Elapsed:",-30} {MainWindow.FormatElapsed(totalElapsed)}");
         }
 
-        AppendCategory(sb, "Hash Mismatches", mismatches, " (Hash mismatch)", maxItemsPerCategory);
-        AppendCategory(sb, "Missing from .sha256", missingFromSha, " (Not found in .sha256 file)", maxItemsPerCategory);
-        AppendCategory(sb, "Missing on Disk", missingOnDisk, " (File not found but in .sha256)", maxItemsPerCategory);
+        // 2. Group integrity errors separately from unverified files so real failures stand out immediately.
+        if (totalIntegrityErrors > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("=== Integrity Errors ===");
+            AppendCategory(sb, "Hash Mismatches", "file content differs from stored .sha256 hash", mismatches, maxItemsPerCategory);
+            AppendCategory(sb, "Read Errors", "could not read or hash file", readErrors, maxItemsPerCategory);
+            AppendCategory(sb, "Missing on Disk", "listed in .sha256 but not found on disk", missingOnDisk, maxItemsPerCategory);
+        }
+
+        if (withoutShaEntry.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("=== Unverified Files ===");
+            AppendCategory(sb, "Files without a .sha256 entry", "not hashed", withoutShaEntry, maxItemsPerCategory);
+        }
+
+        if (totalIntegrityErrors == 0 && withoutShaEntry.Count == 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("All checked files matched their stored .sha256 hashes with no errors.");
+        }
 
         if (!string.IsNullOrWhiteSpace(savedLogFilePath))
         {
             sb.AppendLine();
-            sb.AppendLine("Full log saved to:");
+            sb.AppendLine("Summary log saved to:");
             sb.Append("  ").AppendLine(savedLogFilePath);
         }
 
         return sb.ToString().TrimEnd();
     }
 
-    private static void AppendCategory(StringBuilder sb, string heading, IReadOnlyList<string> rawEntries, string boilerplateSuffix, int maxItemsPerCategory)
+    /// <summary>
+    /// Formats the parenthetical breakdown displayed beside the count of files checked against <c>.sha256</c> manifests.
+    /// </summary>
+    /// <param name="totalChecked">Total files checked against a manifest entry.</param>
+    /// <param name="matched">Count of files whose hash matched.</param>
+    /// <param name="mismatches">Count of files whose hash differed.</param>
+    /// <param name="readErrors">Count of files that failed to read or hash.</param>
+    /// <returns>A parenthetical summary string.</returns>
+    private static string FormatCheckedBreakdown(int totalChecked, int matched, int mismatches, int readErrors)
     {
-        if (rawEntries.Count == 0)
+        if (totalChecked == 0)
+        {
+            return "(none — no selected files had a .sha256 entry)";
+        }
+
+        string mismatchWord = mismatches == 1 ? "hash mismatch" : "hash mismatches";
+        string breakdown = $"{matched:N0} matched, {mismatches:N0} {mismatchWord}";
+        if (readErrors > 0)
+        {
+            string readErrorWord = readErrors == 1 ? "read error" : "read errors";
+            breakdown += $", {readErrors:N0} {readErrorWord}";
+        }
+
+        return $"({breakdown})";
+    }
+
+    /// <summary>
+    /// Appends a sorted, optionally truncated section of file entries to the verification report.
+    /// </summary>
+    /// <param name="sb">Destination string builder.</param>
+    /// <param name="heading">Category heading text.</param>
+    /// <param name="description">Brief explanation appended after the count.</param>
+    /// <param name="entries">Entries belonging to this category.</param>
+    /// <param name="maxItemsPerCategory">Maximum entries to display before emitting a truncation notice.</param>
+    private static void AppendCategory(StringBuilder sb, string heading, string description, IReadOnlyList<string> entries, int maxItemsPerCategory)
+    {
+        if (entries.Count == 0)
         {
             return;
         }
 
         sb.AppendLine();
-        sb.AppendLine($"{heading} ({rawEntries.Count:N0})");
+        sb.AppendLine($"{heading} ({entries.Count:N0}) — {description}");
 
-        var sorted = rawEntries
-            .Select(entry => StripSuffix(entry, boilerplateSuffix))
+        var sorted = entries
             .OrderBy(entry => entry, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
@@ -175,15 +265,8 @@ public partial class VerifyResultsDialog : Window
 
         if (sorted.Count > toShow)
         {
-            sb.AppendLine($"  ... and {sorted.Count - toShow:N0} more (see full log)");
+            sb.AppendLine($"  ... and {sorted.Count - toShow:N0} more (use \"Save Results...\" for complete list)");
         }
-    }
-
-    private static string StripSuffix(string value, string suffix)
-    {
-        return value.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)
-            ? value[..^suffix.Length]
-            : value;
     }
 
     private void SaveResultsButton_Click(object sender, RoutedEventArgs e)

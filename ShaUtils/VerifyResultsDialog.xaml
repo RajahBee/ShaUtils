@@ -1,7 +1,7 @@
 <Window x:Class="ShaUtils.VerifyResultsDialog"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Verification Complete" Width="660" Height="420" MinWidth="480" MinHeight="260"
+        Title="Verification Complete" Width="740" Height="460" MinWidth="520" MinHeight="280"
         WindowStartupLocation="CenterOwner"
         ResizeMode="CanResize"
         ShowInTaskbar="False"
