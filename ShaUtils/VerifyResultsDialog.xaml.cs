@@ -7,6 +7,54 @@ using Microsoft.Win32;
 namespace ShaUtils;
 
 /// <summary>
+/// Captures counts of items intentionally excluded during a Verify operation (system/sync folders,
+/// locked live-OS files, cloud-only placeholders, and optionally skipped large VM/backup files).
+/// </summary>
+/// <param name="ExcludedFolders">Number of excluded system, volume-metadata, or sync-cache folders skipped without descending into them.</param>
+/// <param name="LockedOsFiles">Number of always-locked active-OS files skipped.</param>
+/// <param name="CloudPlaceholderFiles">Number of un-downloaded cloud-only placeholder stubs skipped.</param>
+/// <param name="LargeFiles">Number of virtualization or backup image files skipped when the large-file filter was checked.</param>
+public readonly record struct VerifySkipSummary(
+    int ExcludedFolders,
+    int LockedOsFiles,
+    int CloudPlaceholderFiles,
+    int LargeFiles)
+{
+    /// <summary>Gets a value indicating whether at least one item was intentionally skipped.</summary>
+    public bool HasAny => ExcludedFolders > 0 || LockedOsFiles > 0 || CloudPlaceholderFiles > 0 || LargeFiles > 0;
+
+    /// <summary>
+    /// Formats all non-zero skip counts into a compact, comma-separated human-readable summary.
+    /// </summary>
+    /// <returns>A summary string describing each non-zero skipped category.</returns>
+    public string FormatSummary()
+    {
+        List<string> parts = [];
+        if (ExcludedFolders > 0)
+        {
+            parts.Add($"{ExcludedFolders:N0} {(ExcludedFolders == 1 ? "system/sync folder" : "system/sync folders")}");
+        }
+
+        if (LockedOsFiles > 0)
+        {
+            parts.Add($"{LockedOsFiles:N0} {(LockedOsFiles == 1 ? "locked OS file" : "locked OS files")}");
+        }
+
+        if (CloudPlaceholderFiles > 0)
+        {
+            parts.Add($"{CloudPlaceholderFiles:N0} {(CloudPlaceholderFiles == 1 ? "cloud-only file" : "cloud-only files")}");
+        }
+
+        if (LargeFiles > 0)
+        {
+            parts.Add($"{LargeFiles:N0} {(LargeFiles == 1 ? "large VM/backup file" : "large VM/backup files")}");
+        }
+
+        return string.Join(", ", parts);
+    }
+}
+
+/// <summary>
 /// Displays a concise, vertically scrollable, drag-selectable summary report after a Verify operation completes,
 /// with optional one-click access to reveal the saved full-drive verification log in Windows Explorer.
 /// </summary>
@@ -30,6 +78,8 @@ public partial class VerifyResultsDialog : Window
     /// <param name="readErrors">Entries for files that had a <c>.sha256</c> entry but failed to read or hash.</param>
     /// <param name="withoutShaEntry">Paths of files present on disk without a <c>.sha256</c> entry (not hashed).</param>
     /// <param name="missingOnDisk">Paths of files listed in <c>.sha256</c> that were missing on disk during verification.</param>
+    /// <param name="inaccessibleFolders">Paths of selected folders that could not be enumerated due to permission errors.</param>
+    /// <param name="skipSummary">Counts of intentionally excluded folders and files skipped during verification.</param>
     /// <param name="totalBytesHashed">Total bytes read and hashed during the verification phase.</param>
     /// <param name="hashingElapsed">Elapsed duration of the active hashing phase.</param>
     /// <param name="totalElapsed">Total elapsed wall-clock duration of the Verify operation.</param>
@@ -42,6 +92,8 @@ public partial class VerifyResultsDialog : Window
         IReadOnlyList<string> readErrors,
         IReadOnlyList<string> withoutShaEntry,
         IReadOnlyList<string> missingOnDisk,
+        IReadOnlyList<string> inaccessibleFolders,
+        VerifySkipSummary skipSummary,
         long totalBytesHashed,
         TimeSpan hashingElapsed,
         TimeSpan totalElapsed,
@@ -52,6 +104,7 @@ public partial class VerifyResultsDialog : Window
         ArgumentNullException.ThrowIfNull(readErrors);
         ArgumentNullException.ThrowIfNull(withoutShaEntry);
         ArgumentNullException.ThrowIfNull(missingOnDisk);
+        ArgumentNullException.ThrowIfNull(inaccessibleFolders);
 
         InitializeComponent();
         ThemeManager.ApplyWindowTitleBarTheme(this);
@@ -60,7 +113,7 @@ public partial class VerifyResultsDialog : Window
         LastSavedDirectory = initialSaveDirectory;
 
         // 1. Classify outcome into three severity tiers: all matched, uncovered-only warnings, or integrity errors.
-        int totalIntegrityErrors = mismatches.Count + readErrors.Count + missingOnDisk.Count;
+        int totalIntegrityErrors = mismatches.Count + readErrors.Count + missingOnDisk.Count + inaccessibleFolders.Count;
         int totalWithoutSha = withoutShaEntry.Count;
         if (totalIntegrityErrors == 0 && totalWithoutSha == 0)
         {
@@ -91,6 +144,8 @@ public partial class VerifyResultsDialog : Window
             readErrors,
             withoutShaEntry,
             missingOnDisk,
+            inaccessibleFolders,
+            skipSummary,
             totalBytesHashed,
             hashingElapsed,
             totalElapsed,
@@ -104,6 +159,8 @@ public partial class VerifyResultsDialog : Window
             readErrors,
             withoutShaEntry,
             missingOnDisk,
+            inaccessibleFolders,
+            skipSummary,
             totalBytesHashed,
             hashingElapsed,
             totalElapsed,
@@ -125,6 +182,8 @@ public partial class VerifyResultsDialog : Window
     /// <param name="readErrors">Files that failed to read or hash.</param>
     /// <param name="withoutShaEntry">Paths lacking a <c>.sha256</c> entry.</param>
     /// <param name="missingOnDisk">Paths listed in <c>.sha256</c> but missing on disk.</param>
+    /// <param name="inaccessibleFolders">Paths of selected folders blocked by permission errors.</param>
+    /// <param name="skipSummary">Counts of intentionally excluded folders and files skipped during verification.</param>
     /// <param name="totalBytesHashed">Total bytes hashed across checked files.</param>
     /// <param name="hashingElapsed">Elapsed duration of active hashing.</param>
     /// <param name="totalElapsed">Total wall-clock elapsed duration.</param>
@@ -138,13 +197,15 @@ public partial class VerifyResultsDialog : Window
         IReadOnlyList<string> readErrors,
         IReadOnlyList<string> withoutShaEntry,
         IReadOnlyList<string> missingOnDisk,
+        IReadOnlyList<string> inaccessibleFolders,
+        VerifySkipSummary skipSummary,
         long totalBytesHashed,
         TimeSpan hashingElapsed,
         TimeSpan totalElapsed,
         string? savedLogFilePath,
         int maxItemsPerCategory)
     {
-        int totalIntegrityErrors = mismatches.Count + readErrors.Count + missingOnDisk.Count;
+        int totalIntegrityErrors = mismatches.Count + readErrors.Count + missingOnDisk.Count + inaccessibleFolders.Count;
         int totalCheckedAgainstSha = totalMatches + mismatches.Count + readErrors.Count;
 
         // 1. Right-align counts across the summary block so the totals reconcile visually in Consolas.
@@ -152,9 +213,14 @@ public partial class VerifyResultsDialog : Window
         string checkedText = totalCheckedAgainstSha.ToString("N0");
         string withoutShaText = withoutShaEntry.Count.ToString("N0");
         string missingDiskText = missingOnDisk.Count.ToString("N0");
+        string inaccessibleText = inaccessibleFolders.Count.ToString("N0");
         int numWidth = Math.Max(
             Math.Max(selectedText.Length, checkedText.Length),
             Math.Max(withoutShaText.Length, missingDiskText.Length));
+        if (inaccessibleFolders.Count > 0)
+        {
+            numWidth = Math.Max(numWidth, inaccessibleText.Length);
+        }
 
         string checkedBreakdown = FormatCheckedBreakdown(totalCheckedAgainstSha, totalMatches, mismatches.Count, readErrors.Count);
 
@@ -163,6 +229,16 @@ public partial class VerifyResultsDialog : Window
         sb.AppendLine($"{"  Checked against .sha256:",-30} {checkedText.PadLeft(numWidth)}  {checkedBreakdown}");
         sb.AppendLine($"{"  Files without .sha256 entry:",-30} {withoutShaText.PadLeft(numWidth)}  (not hashed)");
         sb.AppendLine($"{"  Missing on disk:",-30} {missingDiskText.PadLeft(numWidth)}");
+        if (inaccessibleFolders.Count > 0)
+        {
+            sb.AppendLine($"{"Inaccessible folders:",-30} {inaccessibleText.PadLeft(numWidth)}  (permission denied)");
+        }
+
+        if (skipSummary.HasAny)
+        {
+            sb.AppendLine($"{"Skipped (excluded):",-30} {skipSummary.FormatSummary()}");
+        }
+
         sb.AppendLine();
 
         if (totalBytesHashed > 0)
@@ -184,6 +260,7 @@ public partial class VerifyResultsDialog : Window
             AppendCategory(sb, "Hash Mismatches", "file content differs from stored .sha256 hash", mismatches, maxItemsPerCategory);
             AppendCategory(sb, "Read Errors", "could not read or hash file", readErrors, maxItemsPerCategory);
             AppendCategory(sb, "Missing on Disk", "listed in .sha256 but not found on disk", missingOnDisk, maxItemsPerCategory);
+            AppendCategory(sb, "Inaccessible Folders", "permission denied — folder could not be read", inaccessibleFolders, maxItemsPerCategory);
         }
 
         if (withoutShaEntry.Count > 0)

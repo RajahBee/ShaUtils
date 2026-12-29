@@ -114,6 +114,19 @@ public class FileSystemNodeData
     public long FileSize { get; set; }
     public bool IsExplicitlySelected { get; set; }
     public bool ShouldBeExpanded { get; set; }
+
+    /// <summary>Gets or sets the count of excluded system, volume-metadata, or sync-cache child folders skipped directly under this directory.</summary>
+    public int SkippedExcludedDirCount { get; set; }
+
+    /// <summary>Gets or sets the count of un-downloaded cloud-only placeholder files skipped directly under this directory.</summary>
+    public int SkippedCloudFileCount { get; set; }
+
+    /// <summary>Gets or sets the count of always-locked active-OS files skipped directly under this directory.</summary>
+    public int SkippedLockedOsFileCount { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether enumerating this directory failed with <see cref="UnauthorizedAccessException"/>.</summary>
+    public bool IsAccessDenied { get; set; }
+
     public List<FileSystemNodeData> ChildrenData { get; set; } = [];
 }
 
@@ -131,6 +144,18 @@ public class FileSystemItem : DependencyObject
     public string FormattedFileSize => IsDirectory ? string.Empty : MainWindow.FormatFileSize(FileSize);
 
     public bool HasDummyChild { get; set; }
+
+    /// <summary>Gets or sets the count of excluded system, volume-metadata, or sync-cache child folders skipped directly under this directory.</summary>
+    public int SkippedExcludedDirCount { get; set; }
+
+    /// <summary>Gets or sets the count of un-downloaded cloud-only placeholder files skipped directly under this directory.</summary>
+    public int SkippedCloudFileCount { get; set; }
+
+    /// <summary>Gets or sets the count of always-locked active-OS files skipped directly under this directory.</summary>
+    public int SkippedLockedOsFileCount { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether enumerating this directory failed with <see cref="UnauthorizedAccessException"/>.</summary>
+    public bool IsAccessDenied { get; set; }
 
     public bool? IsChecked { get => (bool?)GetValue(IsCheckedProperty); set => SetValue(IsCheckedProperty, value); }
     public static readonly DependencyProperty IsCheckedProperty = DependencyProperty.Register("IsChecked", typeof(bool?), typeof(FileSystemItem), new PropertyMetadata(false, OnIsCheckedChanged));
@@ -476,17 +501,79 @@ public partial class MainWindow : Window
         }
     }
 
-    private static readonly HashSet<string> ExcludedFolderNames = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly string SystemDriveRoot = Path.GetPathRoot(Environment.SystemDirectory) ?? string.Empty;
+    private static readonly string SystemDriveRootTrimmed = string.IsNullOrEmpty(SystemDriveRoot)
+        ? string.Empty
+        : Path.TrimEndingDirectorySeparator(SystemDriveRoot);
+    private static readonly string SystemUsersDirectory = string.IsNullOrEmpty(SystemDriveRoot)
+        ? string.Empty
+        : Path.Combine(SystemDriveRoot, "Users");
+
+    // Windows cloud Files On-Demand placeholder flags: FILE_ATTRIBUTE_OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS.
+    private const FileAttributes CloudPlaceholderAttributes =
+        FileAttributes.Offline | (FileAttributes)0x00040000 | (FileAttributes)0x00400000;
+
+    // Volume metadata folders created by Windows/macOS at the root of every formatted drive.
+    private static readonly HashSet<string> EveryDriveRootExcludedFolders = new(StringComparer.OrdinalIgnoreCase)
     {
-        "$RECYCLE.BIN", "System Volume Information", "Config.Msi", "MSOCache",
-        "Windows", "Program Files", "Program Files (x86)", "ProgramData", "AppData",
-        "OneDrive", "Dropbox", "Google Drive", "iCloudDrive",
-        "node_modules", ".cache", "Recovery"
+        "$RECYCLE.BIN", "System Volume Information",
+        ".Trashes", ".Spotlight-V100", ".fseventsd"
     };
-    private static readonly HashSet<string> ExcludedFileNames = new(StringComparer.OrdinalIgnoreCase)
+
+    // Active Windows OS folders skipped only at the booted system drive root (never on restored backups on other drives).
+    private static readonly HashSet<string> SystemDriveRootExcludedFolders = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Windows", "Program Files", "Program Files (x86)", "ProgramData",
+        "Recovery", "Config.Msi", "MSOCache", "PerfLogs",
+        "Windows.old", "WindowsApps", "WpSystem", "WUDownloadCache",
+        "$WinREAgent", "$SysReset", "$GetCurrent", "$WINDOWS.~BT", "$WINDOWS.~WS"
+    };
+
+    // Built-in Windows system-managed profiles under <SystemDriveRoot>Users\ that contain no user data and are ACL-locked.
+    private static readonly HashSet<string> SystemUsersExcludedFolders = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "WsiAccount", "WDAGUtilityAccount"
+    };
+
+    // Volatile per-user cache/config subtree skipped only under the active OS drive's Users\<user>\ directory.
+    private static readonly HashSet<string> SystemUserProfileExcludedFolders = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "AppData"
+    };
+
+    // Ephemeral sync-client staging/cache folders and NAS recycle bins skipped at any depth on all drives.
+    private static readonly HashSet<string> SyncCacheFolderNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".dropbox.cache", ".tmp.drivedownload", "OneDriveTemp",
+        ".SynologyWorkingDirectory", "#recycle", "@eaDir"
+    };
+
+    // Kernel-locked files at the active OS drive root that cannot be read while Windows is running.
+    private static readonly HashSet<string> SystemDriveRootLockedFileNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "pagefile.sys", "swapfile.sys", "hiberfil.sys"
     };
+
+    // Broad read-only benchmark discovery exclusions so sampling avoids OS, sync, cache, and locked files.
+    private static readonly HashSet<string> BenchmarkExcludedFolderNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "$RECYCLE.BIN", "System Volume Information", ".Trashes", ".Spotlight-V100", ".fseventsd",
+        "Windows", "Program Files", "Program Files (x86)", "ProgramData",
+        "Recovery", "Config.Msi", "MSOCache", "PerfLogs",
+        "Windows.old", "WindowsApps", "WpSystem", "WUDownloadCache",
+        "$WinREAgent", "$SysReset", "$GetCurrent", "$WINDOWS.~BT", "$WINDOWS.~WS",
+        "WsiAccount", "WDAGUtilityAccount",
+        "AppData", "OneDrive", "Dropbox", "Google Drive", "iCloudDrive",
+        "node_modules", ".cache",
+        ".dropbox.cache", ".tmp.drivedownload", "OneDriveTemp",
+        ".SynologyWorkingDirectory", "#recycle", "@eaDir"
+    };
+
+    private static readonly HashSet<string> BenchmarkExcludedFileNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "pagefile.sys", "swapfile.sys", "hiberfil.sys", "DumpStack.log", "DumpStack.log.tmp"
+    };
+
     private static readonly HashSet<string> LargeFileExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".tibx", ".mrimg", ".vhd", ".vhdx", ".vmdk", ".vdi"
@@ -508,6 +595,160 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="directoryPath"/> is the root of the active booted Windows drive.
+    /// </summary>
+    /// <param name="directoryPath">Directory path to test.</param>
+    /// <returns><see langword="true"/> only when <paramref name="directoryPath"/> equals <see cref="SystemDriveRoot"/>; otherwise <see langword="false"/>.</returns>
+    private static bool IsSystemDriveRoot(string directoryPath)
+    {
+        return !string.IsNullOrEmpty(SystemDriveRootTrimmed)
+            && string.Equals(
+                Path.TrimEndingDirectorySeparator(directoryPath),
+                SystemDriveRootTrimmed,
+                StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="path"/> resides on the active booted Windows drive.
+    /// </summary>
+    /// <param name="path">File or directory path to test.</param>
+    /// <returns><see langword="true"/> if <paramref name="path"/> shares the root of <see cref="SystemDriveRoot"/>; otherwise <see langword="false"/>.</returns>
+    private static bool IsOnSystemDrive(string path)
+    {
+        if (string.IsNullOrEmpty(SystemDriveRootTrimmed))
+        {
+            return false;
+        }
+
+        string? root = Path.GetPathRoot(path);
+        return !string.IsNullOrEmpty(root)
+            && string.Equals(
+                Path.TrimEndingDirectorySeparator(root),
+                SystemDriveRootTrimmed,
+                StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="directoryPath"/> is the active OS drive's
+    /// <c>Users</c> directory (for example, <c>C:\Users</c>).
+    /// </summary>
+    /// <param name="directoryPath">Directory path to test.</param>
+    /// <returns><see langword="true"/> if <paramref name="directoryPath"/> equals <see cref="SystemUsersDirectory"/>; otherwise <see langword="false"/>.</returns>
+    private static bool IsSystemUsersDirectory(string directoryPath)
+    {
+        return !string.IsNullOrEmpty(SystemUsersDirectory)
+            && string.Equals(
+                Path.TrimEndingDirectorySeparator(directoryPath),
+                SystemUsersDirectory,
+                StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="directoryPath"/> is an immediate user profile
+    /// directory under the active OS drive's <c>Users</c> folder (for example, <c>C:\Users\roger</c>).
+    /// </summary>
+    /// <param name="directoryPath">Directory path to test.</param>
+    /// <returns><see langword="true"/> if <paramref name="directoryPath"/>'s parent equals <see cref="SystemUsersDirectory"/>; otherwise <see langword="false"/>.</returns>
+    private static bool IsSystemUserProfileDir(string directoryPath)
+    {
+        if (string.IsNullOrEmpty(SystemUsersDirectory))
+        {
+            return false;
+        }
+
+        string trimmed = Path.TrimEndingDirectorySeparator(directoryPath);
+        string? parent = Path.GetDirectoryName(trimmed);
+        return !string.IsNullOrEmpty(parent)
+            && string.Equals(
+                Path.TrimEndingDirectorySeparator(parent),
+                SystemUsersDirectory,
+                StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="attributes"/> mark a cloud-only placeholder stub
+    /// whose contents are not stored locally (reading it would trigger a cloud download).
+    /// </summary>
+    /// <param name="attributes">Windows file attributes for the file entry.</param>
+    /// <returns><see langword="true"/> if any cloud placeholder flag is set; otherwise <see langword="false"/>.</returns>
+    private static bool IsCloudPlaceholder(FileAttributes attributes)
+    {
+        return (attributes & CloudPlaceholderAttributes) != 0;
+    }
+
+    /// <summary>
+    /// Evaluates whether a subdirectory <paramref name="dirName"/> inside <paramref name="parentDir"/> should
+    /// be excluded using volume-root, live-OS-drive-root, built-in system account, live-OS-user-profile, and sync-cache scopes.
+    /// </summary>
+    /// <param name="parentDir">Directory containing <paramref name="dirName"/>.</param>
+    /// <param name="dirName">Bare name of the child directory.</param>
+    /// <returns><see langword="true"/> if the directory should be skipped; otherwise <see langword="false"/>.</returns>
+    private static bool ShouldExcludeDirectory(string parentDir, ReadOnlySpan<char> dirName)
+    {
+        if (SyncCacheFolderNames.GetAlternateLookup<ReadOnlySpan<char>>().Contains(dirName))
+        {
+            return true;
+        }
+
+        if (IsDriveRoot(parentDir))
+        {
+            if (EveryDriveRootExcludedFolders.GetAlternateLookup<ReadOnlySpan<char>>().Contains(dirName))
+            {
+                return true;
+            }
+
+            if (IsSystemDriveRoot(parentDir) &&
+                SystemDriveRootExcludedFolders.GetAlternateLookup<ReadOnlySpan<char>>().Contains(dirName))
+            {
+                return true;
+            }
+        }
+        else if (IsSystemUsersDirectory(parentDir) &&
+                 SystemUsersExcludedFolders.GetAlternateLookup<ReadOnlySpan<char>>().Contains(dirName))
+        {
+            return true;
+        }
+        else if (IsSystemUserProfileDir(parentDir) &&
+                 SystemUserProfileExcludedFolders.GetAlternateLookup<ReadOnlySpan<char>>().Contains(dirName))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Evaluates whether a file name inside <paramref name="parentDir"/> is a permanently locked live-OS file
+    /// on the active booted Windows drive.
+    /// </summary>
+    /// <param name="parentDir">Directory containing <paramref name="fileName"/>.</param>
+    /// <param name="fileName">Bare name of the file.</param>
+    /// <returns><see langword="true"/> if the file name matches an active-OS locked file; otherwise <see langword="false"/>.</returns>
+    private static bool ShouldExcludeFileName(string parentDir, ReadOnlySpan<char> fileName)
+    {
+        return IsOnSystemDrive(parentDir)
+            && (IsSystemDriveRoot(parentDir)
+                ? SystemDriveRootLockedFileNames.GetAlternateLookup<ReadOnlySpan<char>>().Contains(fileName)
+                    || fileName.Equals("DumpStack.log", StringComparison.OrdinalIgnoreCase)
+                    || fileName.StartsWith("DumpStack.log.", StringComparison.OrdinalIgnoreCase)
+                : IsSystemUserProfileDir(parentDir)
+                    && fileName.StartsWith("ntuser.dat", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// Evaluates whether a file entry should be excluded because it is a cloud-only placeholder stub
+    /// or an always-locked live-OS file on the active booted Windows drive.
+    /// </summary>
+    /// <param name="parentDir">Directory containing <paramref name="fileName"/>.</param>
+    /// <param name="fileName">Bare name of the file.</param>
+    /// <param name="attributes">Windows file attributes for the file entry.</param>
+    /// <returns><see langword="true"/> if the file should be skipped; otherwise <see langword="false"/>.</returns>
+    private static bool ShouldExcludeFile(string parentDir, ReadOnlySpan<char> fileName, FileAttributes attributes)
+    {
+        return IsCloudPlaceholder(attributes) || ShouldExcludeFileName(parentDir, fileName);
+    }
+
+    /// <summary>
     /// Determines whether a checked tree node is an eligible data file for hashing, verification, or entry counting.
     /// </summary>
     /// <param name="item">Checked tree node returned by <see cref="GetCheckedItems"/>.</param>
@@ -517,7 +758,7 @@ public partial class MainWindow : Window
     {
         return !item.IsDirectory
             && !item.FullPath.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase)
-            && !ExcludedFileNames.Contains(item.Name)
+            && !(Path.GetDirectoryName(item.FullPath) is string parentDir && ShouldExcludeFileName(parentDir, item.Name))
             && (!skipLargeFiles || !LargeFileExtensions.Contains(Path.GetExtension(item.Name)));
     }
 
@@ -914,7 +1155,6 @@ public partial class MainWindow : Window
             AttributesToSkip = FileAttributes.None,
             ReturnSpecialDirectories = false
         };
-        var excludedFolderLookup = ExcludedFolderNames.GetAlternateLookup<ReadOnlySpan<char>>();
 
         var queue = new Queue<string>();
         foreach (string dir in recursiveDirs)
@@ -933,11 +1173,10 @@ public partial class MainWindow : Window
 
             string shaFileName = GetExpectedShaFileName(currentDir);
             bool foundShaInCurrentDir = false;
-            bool isRootDir = IsDriveRoot(currentDir);
 
             try
             {
-                // Return only non-reparse subdirectories (skipping ExcludedFolderNames only at drive roots) to avoid allocating strings for skipped files.
+                // Return only non-reparse subdirectories (applying OS-aware folder exclusions) to avoid allocating strings for skipped files.
                 var dirEntries = new FileSystemEnumerable<string>(
                     currentDir,
                     static (ref entry) => entry.ToFullPath(),
@@ -966,7 +1205,7 @@ public partial class MainWindow : Window
                             return false;
                         }
 
-                        if (isRootDir && excludedFolderLookup.Contains(entry.FileName))
+                        if (ShouldExcludeDirectory(currentDir, entry.FileName))
                         {
                             TryReportProgress();
                             return false;
@@ -1131,8 +1370,8 @@ public partial class MainWindow : Window
                 selectedDrive.Name,
                 systemMax,
                 preferredRoots,
-                ExcludedFolderNames,
-                ExcludedFileNames,
+                BenchmarkExcludedFolderNames,
+                BenchmarkExcludedFileNames,
                 progress,
                 token);
 
@@ -1333,8 +1572,56 @@ public partial class MainWindow : Window
         Application.Current.Dispatcher.Invoke(() => { }, DispatcherPriority.Render);
     }
 
+    /// <summary>
+    /// Prompts for explicit confirmation before running <paramref name="operationDescription"/> across the
+    /// entire active booted Windows drive root, while leaving individual folders and non-OS drives unaffected.
+    /// </summary>
+    /// <param name="operationDescription">Human-readable description of the operation being started.</param>
+    /// <returns><see langword="true"/> to proceed; <see langword="false"/> if the user declined.</returns>
+    private bool ConfirmLiveSystemDriveOperation(string operationDescription)
+    {
+        var rootItems = SelectedItemsTreeView.ItemsSource as ObservableCollection<FileSystemItem>;
+        if (rootItems is not { Count: 1 } ||
+            rootItems[0].IsChecked != true ||
+            !IsSystemDriveRoot(rootItems[0].FullPath))
+        {
+            return true;
+        }
+
+        string driveRoot = rootItems[0].FullPath;
+        string message =
+            $"You have selected the entire live Windows system drive ({driveRoot}) for:\n" +
+            $"  {operationDescription}\n\n" +
+            "Core Windows folders (Windows, Program Files, ProgramData, Users\\*\\AppData), kernel-locked files, " +
+            "and cloud-only placeholders are skipped automatically. However, scanning the rest of an active OS " +
+            $"drive can still encounter locked user files, cloud-synced folders, or permission errors (for example, writing {driveRoot}.sha256 without Administrator rights).\n\n" +
+            "For most users, selecting specific folders (such as Users\\<you>\\Documents) is safer and faster.\n\n" +
+            "Do you want to continue anyway?";
+
+        MessageBoxResult choice = ThemedMessageBox.Show(
+            this,
+            message,
+            "Confirm Live Windows Drive Selection",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning,
+            MessageBoxResult.No);
+
+        if (choice != MessageBoxResult.Yes)
+        {
+            LogMessage($"{operationDescription} canceled by user (live OS drive confirmation).");
+            return false;
+        }
+
+        return true;
+    }
+
     private async void CreateButton_Click(object sender, RoutedEventArgs e)
     {
+        if (!ConfirmLiveSystemDriveOperation("Create/Update .SHA256 files"))
+        {
+            return;
+        }
+
         _activeOperation = ActiveOperationKind.CreateUpdate;
         _cancellationState = CancellationState.NotCancelled;
         _saveProgressOnCancel = true;
@@ -1726,6 +2013,11 @@ public partial class MainWindow : Window
 
     private async void VerifyButton_Click(object sender, RoutedEventArgs e)
     {
+        if (!ConfirmLiveSystemDriveOperation("Verify .SHA256 files"))
+        {
+            return;
+        }
+
         _activeOperation = ActiveOperationKind.Verify;
         _cancellationState = CancellationState.NotCancelled;
         _activeWorkerCount = 0;
@@ -1818,177 +2110,220 @@ public partial class MainWindow : Window
 
             bool isFullDriveVerification = rootItems.Count == 1 && rootItems[0].IsChecked == true;
 
-            List<FileSystemItem> checkedFiles =
-            [
-                .. checkedItemsList
-                    .Where(item => IsEligibleCheckedFile(item, skipLargeFiles))
-            ];
-            if (checkedFiles.Count == 0)
+            List<FileSystemItem> checkedFiles = [];
+            List<string> inaccessibleFolders = [];
+            int skippedExcludedDirCount = 0;
+            int skippedCloudFileCount = 0;
+            int skippedLockedOsFileCount = 0;
+            int skippedLargeFileCount = 0;
+
+            foreach (FileSystemItem item in checkedItemsList)
             {
-                LogMessage("No eligible files selected for Verify operation.");
+                if (item.IsDirectory)
+                {
+                    skippedExcludedDirCount += item.SkippedExcludedDirCount;
+                    skippedCloudFileCount += item.SkippedCloudFileCount;
+                    skippedLockedOsFileCount += item.SkippedLockedOsFileCount;
+                    if (item.IsAccessDenied)
+                    {
+                        inaccessibleFolders.Add(item.FullPath);
+                    }
+                }
+                else if (IsEligibleCheckedFile(item, skipLargeFiles: false))
+                {
+                    if (skipLargeFiles && LargeFileExtensions.Contains(Path.GetExtension(item.Name)))
+                    {
+                        skippedLargeFileCount++;
+                    }
+                    else
+                    {
+                        checkedFiles.Add(item);
+                    }
+                }
+            }
+
+            var skipSummary = new VerifySkipSummary(
+                skippedExcludedDirCount,
+                skippedLockedOsFileCount,
+                skippedCloudFileCount,
+                skippedLargeFileCount);
+
+            if (checkedFiles.Count == 0 && inaccessibleFolders.Count == 0)
+            {
+                LogMessage(skipSummary.HasAny
+                    ? $"No eligible files selected for Verify operation (skipped: {skipSummary.FormatSummary()})."
+                    : "No eligible files selected for Verify operation.");
                 return;
             }
 
-            int workerThreads = GetSelectedThreadCountClamped();
-            _isPreHashingPhase = false;
-            InitializeWorkerSlots(workerThreads);
-
-            totalFilesToProcess = checkedFiles.Count;
-            totalBytesToProcess = checkedFiles.Sum(f => f.FileSize);
-
-            UpdateOverallProgress(0, totalFilesToProcess, "files verified", 0, totalBytesToProcess, showByteProgress: true);
-            LogMessage($"Found {totalFilesToProcess:N0} selected files ({FormatFileSize(totalBytesToProcess)}) to check. Using {workerThreads} worker threads.");
-            var fileQueue = new ConcurrentQueue<FileSystemItem>(checkedFiles);
-
-            var consumerTasks = new List<Task>();
-            long lastOverallReportTicks = 0;
-            hashingStopwatch.Start();
-            for (int i = 0; i < workerThreads; i++)
+            if (checkedFiles.Count > 0)
             {
-                int slotIndex = i;
-                var slotProgress = new SlotProgressForwarder(slotIndex, progress);
-                consumerTasks.Add(Task.Run(async () =>
+                int workerThreads = GetSelectedThreadCountClamped();
+                _isPreHashingPhase = false;
+                InitializeWorkerSlots(workerThreads);
+
+                totalFilesToProcess = checkedFiles.Count;
+                totalBytesToProcess = checkedFiles.Sum(f => f.FileSize);
+
+                UpdateOverallProgress(0, totalFilesToProcess, "files verified", 0, totalBytesToProcess, showByteProgress: true);
+                LogMessage($"Found {totalFilesToProcess:N0} selected files ({FormatFileSize(totalBytesToProcess)}) to check. Using {workerThreads} worker threads.");
+                var fileQueue = new ConcurrentQueue<FileSystemItem>(checkedFiles);
+
+                var consumerTasks = new List<Task>();
+                long lastOverallReportTicks = 0;
+                hashingStopwatch.Start();
+                for (int i = 0; i < workerThreads; i++)
                 {
-                    var shaFileCache = new Dictionary<string, Dictionary<string, Sha256Entry>>(StringComparer.OrdinalIgnoreCase);
-                    long lastSlotReportTicks = 0;
-
-                    try
+                    int slotIndex = i;
+                    var slotProgress = new SlotProgressForwarder(slotIndex, progress);
+                    consumerTasks.Add(Task.Run(async () =>
                     {
-                        while (true)
+                        var shaFileCache = new Dictionary<string, Dictionary<string, Sha256Entry>>(StringComparer.OrdinalIgnoreCase);
+                        long lastSlotReportTicks = 0;
+
+                        try
                         {
-                            _pauseGate.Wait(gracefulToken);
-                            gracefulToken.ThrowIfCancellationRequested();
-
-                            if (!fileQueue.TryDequeue(out var fileItem))
+                            while (true)
                             {
-                                break;
-                            }
+                                _pauseGate.Wait(gracefulToken);
+                                gracefulToken.ThrowIfCancellationRequested();
 
-                            Interlocked.Increment(ref _activeWorkerCount);
-                            long fileSize = fileItem.FileSize;
-                            long fileReportedBytes = 0;
-
-                            // Throttle small-file slot updates so fast NVMe/SSD drives do not flood the WPF Dispatcher.
-                            long nowTicks = Stopwatch.GetTimestamp();
-                            if (fileSize > LargeFileThreshold || nowTicks - lastSlotReportTicks >= UiProgressThrottleTicks)
-                            {
-                                lastSlotReportTicks = nowTicks;
-                                progress.Report(new ProgressReport
+                                if (!fileQueue.TryDequeue(out var fileItem))
                                 {
-                                    Type = ProgressReport.ReportType.SlotUpdate,
-                                    UpdateType = ProgressReport.SlotUpdateType.Started,
-                                    SlotIndex = slotIndex,
-                                    FileName = fileItem.Name,
-                                    FileSize = FormatFileSize(fileSize),
-                                    FullFileSize = fileSize
-                                });
-                            }
-
-                            try
-                            {
-                                string directoryOrRootPath = Path.GetDirectoryName(fileItem.FullPath) ?? Path.GetPathRoot(fileItem.FullPath)!;
-                                if (!shaFileCache.TryGetValue(directoryOrRootPath, out Dictionary<string, Sha256Entry>? existingShaEntries))
-                                {
-                                    string sha256FileName = Path.GetPathRoot(directoryOrRootPath) == directoryOrRootPath ? ".sha256" : Path.GetFileName(directoryOrRootPath) + ".sha256";
-                                    string sha256FilePath = Path.Combine(directoryOrRootPath, sha256FileName);
-                                    existingShaEntries = ReadSha256File(sha256FilePath);
-                                    shaFileCache[directoryOrRootPath] = existingShaEntries;
+                                    break;
                                 }
 
-                                if (existingShaEntries.TryGetValue(fileItem.Name, out Sha256Entry? storedEntry))
+                                Interlocked.Increment(ref _activeWorkerCount);
+                                long fileSize = fileItem.FileSize;
+                                long fileReportedBytes = 0;
+
+                                // Throttle small-file slot updates so fast NVMe/SSD drives do not flood the WPF Dispatcher.
+                                long nowTicks = Stopwatch.GetTimestamp();
+                                if (fileSize > LargeFileThreshold || nowTicks - lastSlotReportTicks >= UiProgressThrottleTicks)
                                 {
-                                    if (File.Exists(fileItem.FullPath))
+                                    lastSlotReportTicks = nowTicks;
+                                    progress.Report(new ProgressReport
                                     {
-                                        string currentHash = await CalculateSha256(
-                                            fileItem.FullPath,
-                                            forceToken,
-                                            slotProgress,
-                                            delta =>
-                                            {
-                                                fileReportedBytes += delta;
-                                                long liveBytes = Interlocked.Add(ref overallBytesProcessed, delta);
-                                                if (TryConsumeThrottleWindow(ref lastOverallReportTicks, OverallByteProgressThrottleTicks))
-                                                {
-                                                    progress.Report(new ProgressReport
-                                                    {
-                                                        Type = ProgressReport.ReportType.OverallFileCompleted,
-                                                        OverallProgress = Volatile.Read(ref _totalFilesProcessed),
-                                                        OverallBytesProcessed = liveBytes
-                                                    });
-                                                }
-                                            });
-                                        Interlocked.Add(ref totalBytesHashed, fileSize);
-                                        if (string.Equals(currentHash, storedEntry.Hash, StringComparison.OrdinalIgnoreCase))
+                                        Type = ProgressReport.ReportType.SlotUpdate,
+                                        UpdateType = ProgressReport.SlotUpdateType.Started,
+                                        SlotIndex = slotIndex,
+                                        FileName = fileItem.Name,
+                                        FileSize = FormatFileSize(fileSize),
+                                        FullFileSize = fileSize
+                                    });
+                                }
+
+                                try
+                                {
+                                    string directoryOrRootPath = Path.GetDirectoryName(fileItem.FullPath) ?? Path.GetPathRoot(fileItem.FullPath)!;
+                                    if (!shaFileCache.TryGetValue(directoryOrRootPath, out Dictionary<string, Sha256Entry>? existingShaEntries))
+                                    {
+                                        string sha256FileName = Path.GetPathRoot(directoryOrRootPath) == directoryOrRootPath ? ".sha256" : Path.GetFileName(directoryOrRootPath) + ".sha256";
+                                        string sha256FilePath = Path.Combine(directoryOrRootPath, sha256FileName);
+                                        existingShaEntries = ReadSha256File(sha256FilePath);
+                                        shaFileCache[directoryOrRootPath] = existingShaEntries;
+                                    }
+
+                                    if (existingShaEntries.TryGetValue(fileItem.Name, out Sha256Entry? storedEntry))
+                                    {
+                                        if (File.Exists(fileItem.FullPath))
                                         {
-                                            Interlocked.Increment(ref totalMatches);
+                                            string currentHash = await CalculateSha256(
+                                                fileItem.FullPath,
+                                                forceToken,
+                                                slotProgress,
+                                                delta =>
+                                                {
+                                                    fileReportedBytes += delta;
+                                                    long liveBytes = Interlocked.Add(ref overallBytesProcessed, delta);
+                                                    if (TryConsumeThrottleWindow(ref lastOverallReportTicks, OverallByteProgressThrottleTicks))
+                                                    {
+                                                        progress.Report(new ProgressReport
+                                                        {
+                                                            Type = ProgressReport.ReportType.OverallFileCompleted,
+                                                            OverallProgress = Volatile.Read(ref _totalFilesProcessed),
+                                                            OverallBytesProcessed = liveBytes
+                                                        });
+                                                    }
+                                                });
+                                            Interlocked.Add(ref totalBytesHashed, fileSize);
+                                            if (string.Equals(currentHash, storedEntry.Hash, StringComparison.OrdinalIgnoreCase))
+                                            {
+                                                Interlocked.Increment(ref totalMatches);
+                                            }
+                                            else
+                                            {
+                                                mismatchDetails.Add(fileItem.FullPath);
+                                            }
                                         }
                                         else
                                         {
-                                            mismatchDetails.Add(fileItem.FullPath);
+                                            missingOnDiskDetails.Add(fileItem.FullPath);
                                         }
                                     }
                                     else
                                     {
-                                        missingOnDiskDetails.Add(fileItem.FullPath);
+                                        withoutShaEntryDetails.Add(fileItem.FullPath);
                                     }
                                 }
-                                else
+                                catch (Exception fileEx) when (fileEx is not OperationCanceledException)
                                 {
-                                    withoutShaEntryDetails.Add(fileItem.FullPath);
+                                    // Track I/O and access errors separately so they do not inflate hash mismatches.
+                                    readErrorDetails.Add($"{fileItem.FullPath}: {fileEx.Message}");
                                 }
-                            }
-                            catch (Exception fileEx) when (fileEx is not OperationCanceledException)
-                            {
-                                // Track I/O and access errors separately so they do not inflate hash mismatches.
-                                readErrorDetails.Add($"{fileItem.FullPath}: {fileEx.Message}");
-                            }
-                            finally
-                            {
-                                // Advance planned bytes for skipped/missing/failed files without skewing totalBytesHashed throughput stats.
-                                if (!forceToken.IsCancellationRequested)
+                                finally
                                 {
-                                    long deltaAdjust = fileSize - fileReportedBytes;
-                                    if (deltaAdjust != 0)
+                                    // Advance planned bytes for skipped/missing/failed files without skewing totalBytesHashed throughput stats.
+                                    if (!forceToken.IsCancellationRequested)
                                     {
-                                        Interlocked.Add(ref overallBytesProcessed, deltaAdjust);
+                                        long deltaAdjust = fileSize - fileReportedBytes;
+                                        if (deltaAdjust != 0)
+                                        {
+                                            Interlocked.Add(ref overallBytesProcessed, deltaAdjust);
+                                        }
                                     }
-                                }
 
-                                Interlocked.Decrement(ref _activeWorkerCount);
-                                int currentProgress = Interlocked.Increment(ref _totalFilesProcessed);
-                                if (currentProgress == totalFilesToProcess || TryConsumeThrottleWindow(ref lastOverallReportTicks, OverallByteProgressThrottleTicks))
-                                {
-                                    progress.Report(new ProgressReport
+                                    Interlocked.Decrement(ref _activeWorkerCount);
+                                    int currentProgress = Interlocked.Increment(ref _totalFilesProcessed);
+                                    if (currentProgress == totalFilesToProcess || TryConsumeThrottleWindow(ref lastOverallReportTicks, OverallByteProgressThrottleTicks))
                                     {
-                                        Type = ProgressReport.ReportType.OverallFileCompleted,
-                                        OverallProgress = currentProgress,
-                                        OverallBytesProcessed = Interlocked.Read(ref overallBytesProcessed)
-                                    });
+                                        progress.Report(new ProgressReport
+                                        {
+                                            Type = ProgressReport.ReportType.OverallFileCompleted,
+                                            OverallProgress = currentProgress,
+                                            OverallBytesProcessed = Interlocked.Read(ref overallBytesProcessed)
+                                        });
+                                    }
                                 }
                             }
                         }
-                    }
-                    finally
-                    {
-                        // Always clear the slot to Idle even when exiting via graceful or forced cancellation.
-                        progress.Report(new ProgressReport { Type = ProgressReport.ReportType.SlotUpdate, UpdateType = ProgressReport.SlotUpdateType.Finished, SlotIndex = slotIndex });
-                    }
-                }, gracefulToken));
+                        finally
+                        {
+                            // Always clear the slot to Idle even when exiting via graceful or forced cancellation.
+                            progress.Report(new ProgressReport { Type = ProgressReport.ReportType.SlotUpdate, UpdateType = ProgressReport.SlotUpdateType.Finished, SlotIndex = slotIndex });
+                        }
+                    }, gracefulToken));
+                }
+
+                await Task.WhenAll(consumerTasks);
+                hashingStopwatch.Stop();
             }
 
-            await Task.WhenAll(consumerTasks);
-            hashingStopwatch.Stop();
             int totalMismatches = mismatchDetails.Count;
             int totalReadErrors = readErrorDetails.Count;
             int totalWithoutShaEntry = withoutShaEntryDetails.Count;
             int totalMissingOnDisk = missingOnDiskDetails.Count;
-            int totalIntegrityErrors = totalMismatches + totalReadErrors + totalMissingOnDisk;
+            int totalInaccessibleFolders = inaccessibleFolders.Count;
+            int totalIntegrityErrors = totalMismatches + totalReadErrors + totalMissingOnDisk + totalInaccessibleFolders;
             int totalCheckedAgainstSha = totalMatches + totalMismatches + totalReadErrors;
 
+            string inaccessibleSuffix = totalInaccessibleFolders > 0
+                ? $" | Inaccessible folders: {totalInaccessibleFolders:N0}"
+                : string.Empty;
             string verifySummary =
                 $"Verify complete. Selected: {_totalFilesProcessed:N0} | " +
                 $"Checked against .sha256: {totalCheckedAgainstSha:N0} (Matched: {totalMatches:N0}, Hash mismatches: {totalMismatches:N0}, Read errors: {totalReadErrors:N0}) | " +
-                $"Without .sha256 entry: {totalWithoutShaEntry:N0} | Missing on disk: {totalMissingOnDisk:N0}.";
+                $"Without .sha256 entry: {totalWithoutShaEntry:N0} | Missing on disk: {totalMissingOnDisk:N0}{inaccessibleSuffix}.";
 
             // Use a 3-tier outcome: green when all files match, amber when only uncovered files exist, red for integrity errors.
             if (totalIntegrityErrors == 0 && totalWithoutShaEntry == 0)
@@ -2004,9 +2339,15 @@ public partial class MainWindow : Window
                 LogMessage(verifySummary, "LogErrorBrush", bold: false);
             }
 
+            if (skipSummary.HasAny)
+            {
+                LogMessage($"Skipped (excluded): {skipSummary.FormatSummary()}.");
+            }
+
             ReportLogSamples("Hash Mismatches", "HASH MISMATCH", "hash mismatches", mismatchDetails);
             ReportLogSamples("Read Errors", "READ ERROR", "read errors", readErrorDetails);
             ReportLogSamples("Missing on Disk", "MISSING ON DISK", "missing-on-disk entries", missingOnDiskDetails);
+            ReportLogSamples("Inaccessible Folders (permission denied)", "ACCESS DENIED", "inaccessible folders", inaccessibleFolders);
             ReportLogSamples("Files without a .sha256 entry (not hashed)", "NO .SHA256 ENTRY", "files without a .sha256 entry", withoutShaEntryDetails);
 
             if (totalBytesHashed > 0)
@@ -2067,6 +2408,8 @@ public partial class MainWindow : Window
                 [.. readErrorDetails],
                 [.. withoutShaEntryDetails],
                 [.. missingOnDiskDetails],
+                inaccessibleFolders,
+                skipSummary,
                 totalBytesHashed,
                 hashingStopwatch.Elapsed,
                 stopwatch.Elapsed,
@@ -2128,6 +2471,11 @@ public partial class MainWindow : Window
 
         var selectedActionIndex = ExistingShaFileActionsComboBox.SelectedIndex;
         var actionText = ((ComboBoxItem)ExistingShaFileActionsComboBox.SelectedItem).Content.ToString() ?? "perform this action";
+        if (!ConfirmLiveSystemDriveOperation(actionText))
+        {
+            ExistingShaFileActionsComboBox.SelectedIndex = 0;
+            return;
+        }
         string countNote = _lastExistingShaCount.HasValue
             ? $" ({_lastExistingShaCount.Value:N0} .sha256 file(s) found)"
             : string.Empty;
@@ -3732,9 +4080,9 @@ public partial class MainWindow : Window
     /// <param name="itemPrefix">Uppercase or label prefix prepended to each sample entry line.</param>
     /// <param name="moreLabel">Plural description appended when entries exceed the sample cap.</param>
     /// <param name="items">Entries to summarize in the status log.</param>
-    private void ReportLogSamples(string sectionHeader, string itemPrefix, string moreLabel, ConcurrentBag<string> items)
+    private void ReportLogSamples(string sectionHeader, string itemPrefix, string moreLabel, IReadOnlyCollection<string> items)
     {
-        if (items.IsEmpty)
+        if (items.Count == 0)
         {
             return;
         }
@@ -3829,22 +4177,22 @@ public partial class MainWindow : Window
         {
             List<(string Name, string FullPath, long Length)> dirs = [];
             List<(string Name, string FullPath, long Length)> files = [];
+            int skippedExcludedDirs = 0;
+            int skippedCloudFiles = 0;
+            int skippedLockedOsFiles = 0;
+            bool accessDenied = false;
 
             try
             {
                 await Task.Run(() =>
                 {
-                    // Include Hidden and System entries so protected/hidden files remain visible for hashing and verification.
+                    // Include Hidden and System entries so protected/hidden files remain visible, and surface ACL denials for Verify reporting.
                     var options = new EnumerationOptions
                     {
-                        IgnoreInaccessible = true,
+                        IgnoreInaccessible = false,
                         AttributesToSkip = FileAttributes.None,
                         ReturnSpecialDirectories = false
                     };
-
-                    bool isRootDir = IsDriveRoot(fsi.FullPath);
-                    var excludedFolderLookup = ExcludedFolderNames.GetAlternateLookup<ReadOnlySpan<char>>();
-                    var excludedFileLookup = ExcludedFileNames.GetAlternateLookup<ReadOnlySpan<char>>();
 
                     var entries = new FileSystemEnumerable<(string Name, string FullPath, bool IsDirectory, long Length)>(
                         fsi.FullPath,
@@ -3854,10 +4202,35 @@ public partial class MainWindow : Window
                         ShouldIncludePredicate = (ref entry) =>
                         {
                             token.ThrowIfCancellationRequested();
-                            return entry.IsDirectory
-                                ? (entry.Attributes & FileAttributes.ReparsePoint) == 0
-                                    && (!isRootDir || !excludedFolderLookup.Contains(entry.FileName))
-                                : !excludedFileLookup.Contains(entry.FileName);
+                            if (entry.IsDirectory)
+                            {
+                                if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                                {
+                                    return false;
+                                }
+
+                                if (ShouldExcludeDirectory(fsi.FullPath, entry.FileName))
+                                {
+                                    skippedExcludedDirs++;
+                                    return false;
+                                }
+
+                                return true;
+                            }
+
+                            if (IsCloudPlaceholder(entry.Attributes))
+                            {
+                                skippedCloudFiles++;
+                                return false;
+                            }
+
+                            if (ShouldExcludeFileName(fsi.FullPath, entry.FileName))
+                            {
+                                skippedLockedOsFiles++;
+                                return false;
+                            }
+
+                            return true;
                         }
                     };
 
@@ -3883,12 +4256,18 @@ public partial class MainWindow : Window
             }
             catch (UnauthorizedAccessException)
             {
+                accessDenied = true;
                 LogMessage($"Access denied to directory: {fsi.FullPath}");
             }
             catch (Exception ex)
             {
                 LogMessage($"Error reading contents for '{fsi.FullPath}': {ex.Message}");
             }
+
+            fsi.SkippedExcludedDirCount = skippedExcludedDirs;
+            fsi.SkippedCloudFileCount = skippedCloudFiles;
+            fsi.SkippedLockedOsFileCount = skippedLockedOsFiles;
+            fsi.IsAccessDenied = accessDenied;
 
             foreach (var dir in dirs)
             {
@@ -3998,6 +4377,10 @@ public partial class MainWindow : Window
             IsDirectory = dataNode.IsDirectory,
             FileSize = dataNode.FileSize,
             IsExpanded = dataNode.ShouldBeExpanded,
+            SkippedExcludedDirCount = dataNode.SkippedExcludedDirCount,
+            SkippedCloudFileCount = dataNode.SkippedCloudFileCount,
+            SkippedLockedOsFileCount = dataNode.SkippedLockedOsFileCount,
+            IsAccessDenied = dataNode.IsAccessDenied,
             Parent = parentItem
         };
         uiNodes[dataNode.FullPath] = uiItem;
@@ -4061,20 +4444,20 @@ public partial class MainWindow : Window
     {
         List<(string Name, string FullPath)> dirs = [];
         List<(string Name, string FullPath, long Length)> files = [];
+        int skippedExcludedDirs = 0;
+        int skippedCloudFiles = 0;
+        int skippedLockedOsFiles = 0;
+        bool accessDenied = false;
 
         try
         {
-            // Include Hidden and System entries so protected/hidden files remain visible in the tree.
+            // Include Hidden and System entries so protected/hidden files remain visible, and surface ACL denials for Verify reporting.
             var options = new EnumerationOptions
             {
-                IgnoreInaccessible = true,
+                IgnoreInaccessible = false,
                 AttributesToSkip = FileAttributes.None,
                 ReturnSpecialDirectories = false
             };
-
-            bool isRootDir = IsDriveRoot(currentPath);
-            var excludedFolderLookup = ExcludedFolderNames.GetAlternateLookup<ReadOnlySpan<char>>();
-            var excludedFileLookup = ExcludedFileNames.GetAlternateLookup<ReadOnlySpan<char>>();
 
             var entries = new FileSystemEnumerable<(string Name, string FullPath, bool IsDirectory, long Length)>(
                 currentPath,
@@ -4082,10 +4465,37 @@ public partial class MainWindow : Window
                 options)
             {
                 ShouldIncludePredicate = (ref entry) =>
-                    entry.IsDirectory
-                        ? (entry.Attributes & FileAttributes.ReparsePoint) == 0
-                            && (!isRootDir || !excludedFolderLookup.Contains(entry.FileName))
-                        : !excludedFileLookup.Contains(entry.FileName)
+                {
+                    if (entry.IsDirectory)
+                    {
+                        if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                        {
+                            return false;
+                        }
+
+                        if (ShouldExcludeDirectory(currentPath, entry.FileName))
+                        {
+                            skippedExcludedDirs++;
+                            return false;
+                        }
+
+                        return true;
+                    }
+
+                    if (IsCloudPlaceholder(entry.Attributes))
+                    {
+                        skippedCloudFiles++;
+                        return false;
+                    }
+
+                    if (ShouldExcludeFileName(currentPath, entry.FileName))
+                    {
+                        skippedLockedOsFiles++;
+                        return false;
+                    }
+
+                    return true;
+                }
             };
 
             foreach (var entry in entries)
@@ -4105,12 +4515,18 @@ public partial class MainWindow : Window
         }
         catch (UnauthorizedAccessException)
         {
+            accessDenied = true;
             Application.Current.Dispatcher.Invoke(() => LogMessage($"Access denied to directory: {currentPath}"));
         }
         catch (Exception ex)
         {
             Application.Current.Dispatcher.Invoke(() => LogMessage($"Error reading contents in '{currentPath}': {ex.Message}"));
         }
+
+        parentDataNode.SkippedExcludedDirCount = skippedExcludedDirs;
+        parentDataNode.SkippedCloudFileCount = skippedCloudFiles;
+        parentDataNode.SkippedLockedOsFileCount = skippedLockedOsFiles;
+        parentDataNode.IsAccessDenied = accessDenied;
 
         foreach (var dir in dirs)
         {
@@ -4722,8 +5138,10 @@ public partial class MainWindow : Window
                     token.ThrowIfCancellationRequested();
                     string fileName = Path.GetFileName(file);
 
-                    // Exclude system files/names
-                    if (ExcludedFileNames.Contains(fileName))
+                    var fileInfo = new FileInfo(file);
+
+                    // Skip cloud-only placeholders and active-OS locked files.
+                    if (ShouldExcludeFile(currentDir, fileName, fileInfo.Attributes))
                     {
                         continue;
                     }
@@ -4733,7 +5151,6 @@ public partial class MainWindow : Window
                         continue;
                     }
 
-                    var fileInfo = new FileInfo(file);
                     string relativePath = Path.GetRelativePath(folderPath, file);
                     string displayPath = string.IsNullOrEmpty(displayPrefix)
                         ? relativePath
@@ -4761,13 +5178,12 @@ public partial class MainWindow : Window
             // 2. Process subdirectories in currentDir
             try
             {
-                bool isRootDir = IsDriveRoot(currentDir);
                 var subDirs = Directory.GetDirectories(currentDir);
                 foreach (var subDir in subDirs)
                 {
                     token.ThrowIfCancellationRequested();
                     string dirName = Path.GetFileName(subDir);
-                    if (isRootDir && ExcludedFolderNames.Contains(dirName))
+                    if (ShouldExcludeDirectory(currentDir, dirName))
                     {
                         continue;
                     }
