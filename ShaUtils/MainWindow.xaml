@@ -9,166 +9,79 @@
         WindowStartupLocation="CenterScreen"
         Background="{DynamicResource WindowBackgroundBrush}"
         Foreground="{DynamicResource PrimaryTextBrush}"
-        Loaded="Window_Loaded">
-    <Grid Margin="10">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/>
-            <!-- 0: Header -->
-            <RowDefinition Height="Auto"/>
-            <!-- 1: Folder Comparison Button Row -->
-            <RowDefinition Height="Auto"/>
-            <!-- 2: Buttons and Options -->
-            <RowDefinition Height="Auto"/>
-            <!-- 3: Drive Select & Status Log -->
-            <RowDefinition Height="*"/>
-            <!-- 4: TreeView / Progress View -->
-        </Grid.RowDefinitions>
+        Loaded="Window_Loaded"
+        PreviewKeyDown="Window_PreviewKeyDown">
+    <DockPanel LastChildFill="True">
+        <!-- Option C Menu Bar wired to all application actions, shortcuts, and dynamic Drive/Thread/Count menus -->
+        <Menu x:Name="MainMenuBar" DockPanel.Dock="Top">
+            <MenuItem Header="_File">
+                <MenuItem x:Name="StartMenuIntegrationMenuItem" Header="_Start Menu Integration">
+                    <MenuItem x:Name="AddToStartMenuMenuItem" Header="_Add to Start Menu" Click="AddToStartMenuMenuItem_Click"/>
+                    <MenuItem x:Name="UpdateStartMenuMenuItem" Header="_Update Start Menu Version" Click="UpdateStartMenuMenuItem_Click"/>
+                    <MenuItem x:Name="RemoveFromStartMenuMenuItem" Header="_Remove from Start Menu" Click="RemoveFromStartMenuMenuItem_Click"/>
+                </MenuItem>
+                <Separator/>
+                <MenuItem x:Name="ExitMenuItem" Header="E_xit" InputGestureText="Alt+F4" Click="ExitMenuItem_Click"/>
+            </MenuItem>
+            <MenuItem Header="_Actions">
+                <MenuItem x:Name="CreateMenuItem" Header="_Create / Update .SHA256 Files" Click="CreateButton_Click"/>
+                <MenuItem x:Name="VerifyMenuItem" Header="_Verify Directories" Click="VerifyButton_Click"/>
+                <MenuItem x:Name="CompareFoldersMenuItem" Header="Compare _Two Folders..." Click="CompareFoldersButton_Click"/>
+                <MenuItem x:Name="CountEntriesMenuItem" Header="Count Files _With/Without Entries" Click="CountEntriesButton_Click"/>
+                <Separator/>
+                <MenuItem x:Name="ExistingShaFilesMenuItem" Header="_Existing .SHA256 Files (none selected)">
+                    <MenuItem Header="Make Existing .SHA256 Files _HIDDEN" Tag="1" Click="ExistingShaFileActionMenuItem_Click"/>
+                    <MenuItem Header="Make Existing .SHA256 Files _VISIBLE" Tag="2" Click="ExistingShaFileActionMenuItem_Click"/>
+                    <Separator/>
+                    <MenuItem Header="_DELETE All Existing .SHA256 Files" Tag="3" Click="ExistingShaFileActionMenuItem_Click"/>
+                </MenuItem>
+                <Separator/>
+                <MenuItem x:Name="CancelOperationMenuItem" Header="Cancel _Operation" IsEnabled="False" Click="CancelOperationButton_Click"/>
+            </MenuItem>
+            <MenuItem x:Name="DriveMenu" Header="_Drive [...]">
+                <MenuItem x:Name="SelectDriveMenuItem" Header="_Select Drive"/>
+                <Separator/>
+                <MenuItem x:Name="RefreshDrivesMenuItem" Header="_Refresh Drives" InputGestureText="F5" Click="RefreshDrivesMenuItem_Click"/>
+                <MenuItem x:Name="BenchmarkDriveMenuItem" Header="_Benchmark Selected Drive" IsEnabled="False" Click="BenchmarkButton_Click"/>
+                <MenuItem x:Name="ThreadCountMenuItem" Header="_Thread Count"/>
+            </MenuItem>
+            <MenuItem Header="_Log">
+                <MenuItem x:Name="CopyAllLogMenuItem" Header="Copy _All to Clipboard" Click="CopyAllToClipboard_Click"/>
+                <MenuItem x:Name="CopySelectedLogMenuItem" Header="Copy _Selected Row(s)" InputGestureText="Ctrl+C" Click="CopySelectedRowsToClipboard_Click"/>
+                <MenuItem x:Name="SaveSessionLogMenuItem" Header="_Save Session Log..." InputGestureText="Ctrl+S" Click="SaveSessionLog_Click"/>
+                <Separator/>
+                <MenuItem x:Name="ClearStatusLogMenuItem" Header="C_lear Status Log" Click="ClearStatusLog_Click"/>
+            </MenuItem>
+            <MenuItem Header="_Settings">
+                <MenuItem x:Name="ThemeMenuItem" Header="_Theme">
+                    <MenuItem x:Name="ThemeLightMenuItem" Header="_Light" Tag="Light" Click="ThemeMenuItem_Click"/>
+                    <MenuItem x:Name="ThemeMediumMenuItem" Header="_Medium" Tag="Medium" Click="ThemeMenuItem_Click"/>
+                    <MenuItem x:Name="ThemeDarkMenuItem" Header="_Dark" Tag="Dark" Click="ThemeMenuItem_Click"/>
+                </MenuItem>
+                <Separator/>
+                <MenuItem x:Name="SkipExistingShaMenuItem" Header="Skip Existing .SHA256 Entries (_Resume)" IsCheckable="True" IsChecked="False"/>
+                <MenuItem x:Name="SkipLargeFilesMenuItem" Header="Skip _Virtualization &amp; Backup Files (.vhd, .tibx, etc.)" IsCheckable="True" IsChecked="False"/>
+                <MenuItem x:Name="HideNewShaFilesMenuItem" Header="_Hide New/Updated .SHA256 Files" IsCheckable="True" IsChecked="True"/>
+            </MenuItem>
+            <MenuItem Header="_Help">
+                <MenuItem x:Name="AboutMenuItem" Header="_About ShaUtils" Click="AboutMenuItem_Click"/>
+            </MenuItem>
+        </Menu>
 
-        <!-- Row 0: Header -->
-        <Grid Grid.Row="0" Margin="10">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="Auto"/>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="Auto"/>
-            </Grid.ColumnDefinitions>
-            <!-- Upper-left Theme Selector (150px wide to balance Start Menu button and keep title centered) -->
-            <StackPanel Grid.Column="0" Orientation="Horizontal" Width="150" VerticalAlignment="Center">
-                <TextBlock Text="Theme:" VerticalAlignment="Center" Margin="0,0,6,0" FontWeight="SemiBold"/>
-                <ComboBox x:Name="ThemeComboBox" Width="96" VerticalAlignment="Center"
-                          SelectionChanged="ThemeComboBox_SelectionChanged">
-                    <ComboBoxItem Content="Light" Tag="Light"/>
-                    <ComboBoxItem Content="Medium" Tag="Medium"/>
-                    <ComboBoxItem Content="Dark" Tag="Dark"/>
-                </ComboBox>
-            </StackPanel>
-            
-            <TextBlock Grid.Column="1" Text="ShaUtils: A toolkit for .sha256 hash files"
-                       HorizontalAlignment="Center" FontSize="24"/>
-            
-            <ComboBox x:Name="StartMenuComboBox" Grid.Column="2" Width="150"
-                      VerticalAlignment="Center"
-                      SelectionChanged="StartMenuComboBox_SelectionChanged">
-                <ComboBoxItem IsSelected="True">Start Menu...</ComboBoxItem>
-                <ComboBoxItem x:Name="AddToStartMenuItem">Add to Start Menu</ComboBoxItem>
-                <ComboBoxItem x:Name="UpdateStartMenuItem">Update Start Menu Version</ComboBoxItem>
-                <ComboBoxItem x:Name="RemoveFromStartMenuItem">Remove from Start Menu</ComboBoxItem>
-            </ComboBox>
-        </Grid>
+        <Grid Margin="6">
+            <Grid.RowDefinitions>
+                <!-- 0: Selected Directories / Progress View (top pane) -->
+                <RowDefinition x:Name="DirectoriesRow" Height="*" MinHeight="90"/>
+                <!-- 1: Horizontal resizable splitter bar -->
+                <RowDefinition Height="Auto"/>
+                <!-- 2: Full-width Status Log (bottom pane) -->
+                <RowDefinition x:Name="StatusLogRow" Height="*" MinHeight="90"/>
+            </Grid.RowDefinitions>
 
-        <!-- Row 1: Folder Comparison Button Row -->
-        <Button x:Name="CompareFoldersButton" Grid.Row="1" 
-                Content="Select, calculate, and compare the hashes for two folders and their files" 
-                Padding="10" Margin="5,5,5,10"
-                Click="CompareFoldersButton_Click"/>
-
-        <!-- Row 2: Buttons and Options -->
-        <Grid Grid.Row="2" Margin="0,10">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="*"/>
-            </Grid.ColumnDefinitions>
-
-            <!-- Left Column: Create/Update and Actions -->
-            <StackPanel Grid.Column="0" Margin="5">
-                <Button x:Name="CreateButton" Content="Create/Update .SHA256 files for selected directories" Padding="8,10" Click="CreateButton_Click"/>
-                <CheckBox x:Name="SkipExistingShaEntriesCheckBox"
-                          Content="Skip files that already have a .sha256 entry (resume / add new)"
-                          IsChecked="False" Margin="0,10,0,0">
-                    <CheckBox.ToolTip>
-                        <TextBlock TextWrapping="Wrap" MaxWidth="340">
-                            Skips hashing any file that already has an entry in its folder's .sha256 file.&#x0a;Useful for resuming an interrupted run or adding new files to an archive without re-hashing existing files.&#x0a;Leave unchecked to re-hash and update all selected files.
-                        </TextBlock>
-                    </CheckBox.ToolTip>
-                </CheckBox>
-                <ComboBox x:Name="NewFileActionComboBox" Margin="0,10,0,0">
-                    <ComboBoxItem IsSelected="True">Make new/updated .SHA256 files HIDDEN</ComboBoxItem>
-                    <ComboBoxItem>Make new/updated .SHA256 files VISIBLE</ComboBoxItem>
-                </ComboBox>
-                <ComboBox x:Name="ExistingShaFileActionsComboBox" Margin="0,10,0,0" SelectionChanged="ExistingShaFileActionsComboBox_SelectionChanged">
-                    <ComboBox.ToolTip>
-                        <TextBlock TextWrapping="Wrap" MaxWidth="340">
-                            Applies to existing .sha256 hash files (one per folder) in the selected directories.&#x0a;Click to hide, unhide, or delete those .sha256 files.
-                        </TextBlock>
-                    </ComboBox.ToolTip>
-                    <ComboBoxItem x:Name="ExistingShaActionsHeaderItem">Existing .sha256 file actions (none selected)</ComboBoxItem>
-                    <ComboBoxItem>Make existing .SHA256 files HIDDEN</ComboBoxItem>
-                    <ComboBoxItem>Make existing .SHA256 files VISIBLE</ComboBoxItem>
-                    <ComboBoxItem>DELETE all existing .SHA256 files</ComboBoxItem>
-                </ComboBox>
-            </StackPanel>
-
-            <!-- Right Column: Verify and Options -->
-            <StackPanel Grid.Column="1" Margin="5">
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
-                    <Button x:Name="VerifyButton" Grid.Column="0" Content="Verify selected directories against .SHA256 files" Padding="8,10" Click="VerifyButton_Click"/>
-                    <Button x:Name="CancelOperationButton" Grid.Column="1" Content="Cancel Operation" Padding="8,10" Margin="5,0,0,0" IsEnabled="False" Click="CancelOperationButton_Click"/>
-                </Grid>
-                <CheckBox x:Name="SkipLargeFilesCheckBox" Content="Skip Virtualization &amp; Backup Files (.vhd, .tibx, etc.)"
-                           IsChecked="False" Margin="0,10,0,0"/>
-                <!-- NEW: Count Entries Button -->
-                <Button x:Name="CountEntriesButton" Content="Count files with/without entries in .sha256 files"
-                        Padding="5" Margin="0,10,0,0" Click="CountEntriesButton_Click">
-                    <Button.ToolTip>
-                        <TextBlock TextWrapping="Wrap" MaxWidth="340">
-                            Counts how many selected data files have or lack a matching entry in their folder's .sha256 file.&#x0a;Does not re-hash files or verify existing hash values.
-                        </TextBlock>
-                    </Button.ToolTip>
-                </Button>
-            </StackPanel>
-        </Grid>
-
-        <!-- Row 3: Drive Select & Status Log -->
-        <Grid Grid.Row="3" Margin="0,5">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="175"/>
-                <ColumnDefinition Width="*"/>
-            </Grid.ColumnDefinitions>
-
-            <GroupBox Grid.Column="0" Header="Select Drive" Margin="0,0,5,0">
-                <StackPanel>
-                    <ComboBox x:Name="DriveSelectComboBox" VerticalAlignment="Top" Margin="5,5,5,5"
-                              ToolTip="{Binding SelectedItem.DisplayName, RelativeSource={RelativeSource Self}}"/>
-
-                    <Grid Margin="5,2,5,5">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0" Text="Threads:" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                        <ComboBox x:Name="ThreadCountComboBox" Grid.Column="1" Width="56" HorizontalAlignment="Right" VerticalAlignment="Center"/>
-                    </Grid>
-
-                    <Button x:Name="BenchmarkButton" Content="Benchmark" Padding="6,3" Margin="5,2,5,5" Click="BenchmarkButton_Click">
-                        <Button.ToolTip>
-                            <TextBlock TextWrapping="Wrap" MaxWidth="340">
-                                Benchmarks the selected drive to find the best thread count for SHA-256 hashing.&#x0a;• Read-only: reads existing files on the drive (nothing is written or modified).&#x0a;• Bypasses the Windows RAM cache so speeds reflect actual drive performance.&#x0a;• Tests increasing thread counts and stops early once speed slows down or levels off.&#x0a;• Automatically updates and remembers the optimal thread count for this drive.
-                            </TextBlock>
-                        </Button.ToolTip>
-                    </Button>
-                </StackPanel>
-            </GroupBox>
-
-            <GroupBox Grid.Column="1" Header="Status Log" Margin="5,0,0,0">
-                <ListBox x:Name="StatusLogListBox" SelectionMode="Extended" Height="100"
-                         ToolTip="Right-click in this area for log options.">
-                    <ListBox.ContextMenu>
-                        <ContextMenu>
-                            <MenuItem Header="Copy All to Clipboard" Click="CopyAllToClipboard_Click"/>
-                            <MenuItem Header="Copy Selected Row(s) to Clipboard" Click="CopySelectedRowsToClipboard_Click"/>
-                            <MenuItem Header="Save Session Log..." Click="SaveSessionLog_Click"/>
-                            <MenuItem Header="Clear Status Log" Click="ClearStatusLog_Click"/>
-                        </ContextMenu>
-                    </ListBox.ContextMenu>
-                </ListBox>
-            </GroupBox>
-        </Grid>
-
-        <!-- Row 4: TreeView of Selected Directories / Progress View -->
-        <GroupBox Grid.Row="4" Header="Selected Directories (Left-click checkbox: with subfolders | Right-click: folder only)" Margin="0,5">
+            <!-- Row 0: Selected Directories TreeView / Progress View -->
+            <GroupBox Grid.Row="0"
+                      Header="Selected Directories (Left-click checkbox: with subfolders | Right-click: folder only)"
+                      Margin="0">
             <Grid>
                 <TreeView x:Name="SelectedItemsTreeView" Visibility="Visible">
                     <TreeView.ItemContainerStyle>
@@ -317,5 +230,37 @@
                 </Grid>
             </Grid>
         </GroupBox>
-    </Grid>
+
+            <!-- Row 1: Horizontal Splitter (drag to resize, double-click to reset to 50/50) -->
+            <GridSplitter x:Name="MainPaneSplitter"
+                          Grid.Row="1"
+                          Height="10"
+                          HorizontalAlignment="Stretch"
+                          VerticalAlignment="Center"
+                          ResizeDirection="Rows"
+                          ResizeBehavior="PreviousAndNext"
+                          ShowsPreview="False"
+                          Margin="0,3"
+                          Cursor="SizeNS"
+                          ToolTip="Drag to resize panes — double-click to reset to 50/50"
+                          DragCompleted="MainPaneSplitter_DragCompleted"
+                          PreviewMouseLeftButtonDown="MainPaneSplitter_PreviewMouseLeftButtonDown"/>
+
+            <!-- Row 2: Full-Width Status Log -->
+            <GroupBox Grid.Row="2" Header="Status Log" Margin="0">
+                <ListBox x:Name="StatusLogListBox"
+                         SelectionMode="Extended"
+                         ToolTip="Right-click in this area for log options.">
+                    <ListBox.ContextMenu>
+                        <ContextMenu>
+                            <MenuItem Header="Copy All to Clipboard" Click="CopyAllToClipboard_Click"/>
+                            <MenuItem Header="Copy Selected Row(s) to Clipboard" Click="CopySelectedRowsToClipboard_Click"/>
+                            <MenuItem Header="Save Session Log..." Click="SaveSessionLog_Click"/>
+                            <MenuItem Header="Clear Status Log" Click="ClearStatusLog_Click"/>
+                        </ContextMenu>
+                    </ListBox.ContextMenu>
+                </ListBox>
+            </GroupBox>
+        </Grid>
+    </DockPanel>
 </Window>

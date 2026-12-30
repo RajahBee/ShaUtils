@@ -42,10 +42,52 @@ public static partial class ThemeManager
     private sealed class UserSettings
     {
         public string? Theme { get; set; }
+        public double? PaneSplitRatio { get; set; }
     }
 
     [LibraryImport("dwmapi.dll")]
     private static partial int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    /// <summary>
+    /// Reads and deserializes the persisted settings file from LocalAppData, returning defaults if absent or malformed.
+    /// </summary>
+    /// <returns>The loaded <see cref="UserSettings"/> instance (never <see langword="null"/>).</returns>
+    private static UserSettings LoadSettings()
+    {
+        try
+        {
+            if (!File.Exists(SettingsFilePath))
+            {
+                return new UserSettings();
+            }
+
+            string json = File.ReadAllText(SettingsFilePath);
+            return JsonSerializer.Deserialize<UserSettings>(json) ?? new UserSettings();
+        }
+        catch
+        {
+            // Fall back to defaults if the settings file is unreadable or malformed.
+            return new UserSettings();
+        }
+    }
+
+    /// <summary>
+    /// Serializes and writes <paramref name="settings"/> to LocalAppData, ignoring restricted-permission failures.
+    /// </summary>
+    /// <param name="settings">The settings payload to persist.</param>
+    private static void SaveSettings(UserSettings settings)
+    {
+        try
+        {
+            Directory.CreateDirectory(SettingsDirectory);
+            string json = JsonSerializer.Serialize(settings, SerializerOptions);
+            File.WriteAllText(SettingsFilePath, json);
+        }
+        catch
+        {
+            // Ignore persistence failures (e.g., restricted permissions) so UI interaction still works.
+        }
+    }
 
     /// <summary>
     /// Loads the saved theme preference from LocalAppData, defaulting to <see cref="AppTheme.Medium"/> if unavailable.
@@ -53,45 +95,46 @@ public static partial class ThemeManager
     /// <returns>The persisted <see cref="AppTheme"/> or <see cref="AppTheme.Medium"/> on first run or read failure.</returns>
     public static AppTheme LoadSavedTheme()
     {
-        try
-        {
-            if (!File.Exists(SettingsFilePath))
-            {
-                return AppTheme.Medium;
-            }
-
-            string json = File.ReadAllText(SettingsFilePath);
-            var settings = JsonSerializer.Deserialize<UserSettings>(json);
-            if (settings != null && Enum.TryParse<AppTheme>(settings.Theme, ignoreCase: true, out var parsed))
-            {
-                return parsed;
-            }
-        }
-        catch
-        {
-            // Fall back to default theme if settings file is unreadable or malformed.
-        }
-
-        return AppTheme.Medium;
+        UserSettings settings = LoadSettings();
+        return Enum.TryParse<AppTheme>(settings.Theme, ignoreCase: true, out var parsed)
+            ? parsed
+            : AppTheme.Medium;
     }
 
     /// <summary>
-    /// Persists the selected theme to LocalAppData so it is restored on next launch.
+    /// Persists the selected theme to LocalAppData while preserving other saved preferences.
     /// </summary>
     /// <param name="theme">The theme to save.</param>
     public static void SaveTheme(AppTheme theme)
     {
-        try
-        {
-            Directory.CreateDirectory(SettingsDirectory);
-            var settings = new UserSettings { Theme = theme.ToString() };
-            string json = JsonSerializer.Serialize(settings, SerializerOptions);
-            File.WriteAllText(SettingsFilePath, json);
-        }
-        catch
-        {
-            // Ignore persistence failures (e.g., restricted permissions) so UI switching still works.
-        }
+        UserSettings settings = LoadSettings();
+        settings.Theme = theme.ToString();
+        SaveSettings(settings);
+    }
+
+    /// <summary>
+    /// Loads the persisted proportional split ratio between the top Directories pane and bottom Status Log pane.
+    /// </summary>
+    /// <returns>A finite ratio clamped to <c>[0.05, 0.95]</c>, defaulting to <c>0.5</c> (50/50 split).</returns>
+    public static double LoadSavedPaneSplitRatio()
+    {
+        UserSettings settings = LoadSettings();
+        return settings.PaneSplitRatio is double ratio && double.IsFinite(ratio)
+            ? Math.Clamp(ratio, 0.05, 0.95)
+            : 0.5;
+    }
+
+    /// <summary>
+    /// Persists the proportional split ratio between the top Directories pane and bottom Status Log pane
+    /// while preserving other saved preferences such as the active theme.
+    /// </summary>
+    /// <param name="ratio">Fraction of shared height allocated to the top Directories pane; clamped to <c>[0.05, 0.95]</c>.</param>
+    public static void SavePaneSplitRatio(double ratio)
+    {
+        double clamped = double.IsFinite(ratio) ? Math.Clamp(ratio, 0.05, 0.95) : 0.5;
+        UserSettings settings = LoadSettings();
+        settings.PaneSplitRatio = clamped;
+        SaveSettings(settings);
     }
 
     /// <summary>

@@ -11,6 +11,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Threading;
 using System.Runtime.InteropServices;
@@ -762,8 +763,12 @@ public partial class MainWindow : Window
             && (!skipLargeFiles || !LargeFileExtensions.Contains(Path.GetExtension(item.Name)));
     }
 
-    private readonly bool _isInitializingThemeSelector;
+    private const string WindowTagline = "A toolkit for .sha256 hash files";
     private readonly string _baseTitle = "ShaUtils";
+    private string FullWindowTitle => $"{_baseTitle}     {WindowTagline}";
+    private DriveComboBoxItem? _selectedDriveItem;
+    private int _selectedThreadCount = GetSystemMaxThreads();
+    private bool _isRefreshingDrives;
     private CancellationTokenSource? _shaCountCts;
     private int _shaCountGeneration;
     private int? _lastExistingShaCount;
@@ -776,10 +781,11 @@ public partial class MainWindow : Window
         InitializeComponent();
         ThemeManager.ApplyWindowTitleBarTheme(this);
 
-        // Sync the theme dropdown to the active theme without triggering a redundant save.
-        _isInitializingThemeSelector = true;
-        ThemeComboBox.SelectedIndex = (int)ThemeManager.CurrentTheme;
-        _isInitializingThemeSelector = false;
+        // Restore the persisted vertical pane split ratio before initial layout.
+        ApplyPaneSplitRatio(ThemeManager.LoadSavedPaneSplitRatio());
+
+        // Sync the Settings -> Theme menu checkmarks to the active theme.
+        UpdateThemeMenuChecks(ThemeManager.CurrentTheme);
 
         // Capture the normal versioned title and indicate initialization until async drive/tree loading finishes.
         var versionAttr = typeof(MainWindow).Assembly
@@ -791,8 +797,6 @@ public partial class MainWindow : Window
         _initialPaths = selectedPaths;
         _explicitlySelectedPaths = new HashSet<string>(selectedPaths.Select(p => p.Trim('"').TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)), StringComparer.OrdinalIgnoreCase);
         ActiveTasksItemsControl.ItemsSource = _workerSlots;
-
-        ExistingShaFileActionsComboBox.SelectedIndex = 0;
     }
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
@@ -802,55 +806,201 @@ public partial class MainWindow : Window
             InitializeStartMenuButton();
             FileSystemItem.CheckStateChanged += OnTreeCheckStateChanged;
 
-            InitializeThreadCountComboBox();
+            InitializeThreadCountMenu();
 
-            // Yield once before probing drives so WPF paints the full window interior immediately instead of showing a blank frame.
-            DriveSelectComboBox.IsEnabled = false;
-            BenchmarkButton.IsEnabled = false;
-            LogMessage("Initializing drives...");
+            string? initialDriveRoot = _initialPaths.Any()
+                ? Path.GetPathRoot(_initialPaths.First())
+                : null;
+            await RefreshDrivesAsync(initialDriveRoot, isInitialLoad: true);
+        }
+        finally
+        {
+            await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.Render);
+            Title = FullWindowTitle;
+        }
+
+        // Check for a newer running build compared to the Start Menu copy only after the main window is fully drawn.
+        await CheckForNewerStartMenuUpdateAsync();
+    }
+
+    /// <summary>
+    /// Applies proportional star heights to the top Directories pane and bottom Status Log pane.
+    /// </summary>
+    /// <param name="ratio">Fraction of shared height allocated to the top Directories pane; clamped to <c>[0.05, 0.95]</c>.</param>
+    private void ApplyPaneSplitRatio(double ratio)
+    {
+        double clamped = double.IsFinite(ratio) ? Math.Clamp(ratio, 0.05, 0.95) : 0.5;
+        DirectoriesRow.Height = new GridLength(clamped, GridUnitType.Star);
+        StatusLogRow.Height = new GridLength(1.0 - clamped, GridUnitType.Star);
+    }
+
+    /// <summary>
+    /// Resets the vertical pane split to an even 50/50 ratio and persists it if not already centered.
+    /// </summary>
+    private void ResetPaneSplitToMiddle()
+    {
+        double totalHeight = DirectoriesRow.ActualHeight + StatusLogRow.ActualHeight;
+        if (totalHeight > 0 && Math.Abs((DirectoriesRow.ActualHeight / totalHeight) - 0.5) < 0.005)
+        {
+            return;
+        }
+
+        ApplyPaneSplitRatio(0.5);
+        ThemeManager.SavePaneSplitRatio(0.5);
+    }
+
+    /// <summary>
+    /// Normalizes the dragged row heights back into proportional star units and persists the split ratio.
+    /// </summary>
+    /// <param name="sender">The horizontal pane <see cref="GridSplitter"/>.</param>
+    /// <param name="e">Drag completion event arguments.</param>
+    private void MainPaneSplitter_DragCompleted(object sender, DragCompletedEventArgs e)
+    {
+        double totalHeight = DirectoriesRow.ActualHeight + StatusLogRow.ActualHeight;
+        if (totalHeight <= 0)
+        {
+            return;
+        }
+
+        double ratio = Math.Clamp(DirectoriesRow.ActualHeight / totalHeight, 0.05, 0.95);
+        ApplyPaneSplitRatio(ratio);
+        ThemeManager.SavePaneSplitRatio(ratio);
+    }
+
+    /// <summary>
+    /// Intercepts double-clicks on the splitter bar before <see cref="Thumb"/> mouse capture starts a drag,
+    /// resetting the panes to a 50/50 split.
+    /// </summary>
+    /// <param name="sender">The horizontal pane <see cref="GridSplitter"/>.</param>
+    /// <param name="e">Mouse button event arguments.</param>
+    private void MainPaneSplitter_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ClickCount == 2)
+        {
+            ResetPaneSplitToMiddle();
+            e.Handled = true;
+        }
+    }
+
+    /// <summary>
+    /// Escapes underscores so dynamic text (such as drive volume labels) renders literally
+    /// instead of being consumed by WPF as a menu access-key marker.
+    /// </summary>
+    /// <param name="text">Raw display label to place in a <see cref="HeaderedItemsControl.Header"/>.</param>
+    /// <returns>The label with every underscore doubled.</returns>
+    private static string EscapeMenuAccessKey(string text) => text.Replace("_", "__", StringComparison.Ordinal);
+
+    /// <summary>
+    /// Probes available drives off the UI thread, rebuilds the <c>Drive [...] -&gt; Select Drive</c> menu,
+    /// and loads the preferred (or first available) drive's directory tree.
+    /// </summary>
+    /// <param name="preferredDriveRoot">Optional drive root path (for example <c>"O:\\"</c>) to keep selected after refreshing.</param>
+    /// <param name="isInitialLoad"><see langword="true"/> during window startup to log an initialization message.</param>
+    private async Task RefreshDrivesAsync(string? preferredDriveRoot, bool isInitialLoad = false)
+    {
+        if (_isRefreshingDrives || _activeOperation != ActiveOperationKind.None)
+        {
+            return;
+        }
+
+        _isRefreshingDrives = true;
+        SelectDriveMenuItem.IsEnabled = false;
+        RefreshDrivesMenuItem.IsEnabled = false;
+        BenchmarkDriveMenuItem.IsEnabled = false;
+
+        try
+        {
+            // Yield once before probing drives so WPF paints the window/log immediately instead of freezing.
+            LogMessage(isInitialLoad ? "Initializing drives..." : "Refreshing drives...");
             await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.Render);
 
-            // Probe DriveInfo.IsReady and VolumeLabel off the UI thread (slow network/optical/sleeping USB drives cannot freeze startup).
+            // Probe DriveInfo.IsReady and VolumeLabel off the UI thread (slow network/optical/sleeping USB drives cannot freeze UI).
             var driveItems = await Task.Run(() =>
                 DriveInfo.GetDrives()
                     .OrderBy(d => d.Name, StringComparer.OrdinalIgnoreCase)
                     .Select(d => new DriveComboBoxItem(d))
                     .ToList());
 
-            DriveSelectComboBox.ItemsSource = driveItems;
-            DriveSelectComboBox.DisplayMemberPath = nameof(DriveComboBoxItem.DisplayName);
-
-            DriveComboBoxItem? initialItem = null;
-            if (_initialPaths.Any())
+            DriveComboBoxItem? selectedItem = null;
+            if (!string.IsNullOrEmpty(preferredDriveRoot))
             {
-                string initialDrive = Path.GetPathRoot(_initialPaths.First()) ?? string.Empty;
-                initialItem = driveItems.FirstOrDefault(d => d.Drive.Name.Equals(initialDrive, StringComparison.OrdinalIgnoreCase));
+                selectedItem = driveItems.FirstOrDefault(d => d.Drive.Name.Equals(preferredDriveRoot, StringComparison.OrdinalIgnoreCase));
             }
-            initialItem ??= driveItems.FirstOrDefault();
+            selectedItem ??= driveItems.FirstOrDefault();
 
-            if (initialItem != null)
+            PopulateDriveMenu(driveItems, selectedItem);
+
+            if (selectedItem != null)
             {
-                DriveSelectComboBox.SelectedItem = initialItem;
+                await LoadSelectedDriveAsync(selectedItem.Drive);
             }
-
-            // Attach SelectionChanged only after setting the initial item so we await the first drive load cleanly in order.
-            DriveSelectComboBox.SelectionChanged += DriveSelectComboBox_SelectionChanged;
-            DriveSelectComboBox.IsEnabled = true;
-
-            if (initialItem != null)
+            else
             {
-                await LoadSelectedDriveAsync(initialItem.Drive);
+                SelectedItemsTreeView.ItemsSource = null;
+                BenchmarkDriveMenuItem.IsEnabled = false;
+                LogMessage("No drives available.");
             }
         }
         finally
         {
-            DriveSelectComboBox.IsEnabled = true;
-            await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.Render);
-            Title = _baseTitle;
+            _isRefreshingDrives = false;
+            if (_activeOperation == ActiveOperationKind.None)
+            {
+                SelectDriveMenuItem.IsEnabled = true;
+                RefreshDrivesMenuItem.IsEnabled = true;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Populates the <c>Select Drive</c> submenu with live drive items and updates the top-level
+    /// <c>Drive [...]</c> header to reflect the active selection.
+    /// </summary>
+    /// <param name="driveItems">Ordered list of discovered system drives.</param>
+    /// <param name="selectedItem">The drive to mark as currently selected, or <see langword="null"/> if none exist.</param>
+    private void PopulateDriveMenu(List<DriveComboBoxItem> driveItems, DriveComboBoxItem? selectedItem)
+    {
+        SelectDriveMenuItem.Items.Clear();
+        foreach (var item in driveItems)
+        {
+            var menuItem = new MenuItem
+            {
+                Header = EscapeMenuAccessKey(item.DisplayName),
+                Tag = item,
+                IsChecked = ReferenceEquals(item, selectedItem)
+            };
+            menuItem.Click += SelectDriveItem_Click;
+            SelectDriveMenuItem.Items.Add(menuItem);
         }
 
-        // Check for a newer running build compared to the Start Menu copy only after the main window is fully drawn.
-        await CheckForNewerStartMenuUpdateAsync();
+        UpdateActiveDriveMenuState(selectedItem);
+    }
+
+    /// <summary>
+    /// Records the active drive, syncs checkmarks across <c>Select Drive</c>, and updates
+    /// the top-level <c>Drive [...]</c> header.
+    /// </summary>
+    /// <param name="selectedItem">The newly active drive item, or <see langword="null"/> if no drive is selected.</param>
+    private void UpdateActiveDriveMenuState(DriveComboBoxItem? selectedItem)
+    {
+        _selectedDriveItem = selectedItem;
+        foreach (object entry in SelectDriveMenuItem.Items)
+        {
+            if (entry is MenuItem mi)
+            {
+                mi.IsChecked = ReferenceEquals(mi.Tag, selectedItem);
+            }
+        }
+
+        if (selectedItem != null)
+        {
+            string driveLetter = selectedItem.Drive.Name.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            DriveMenu.Header = $"_Drive [{driveLetter}]";
+        }
+        else
+        {
+            DriveMenu.Header = "_Drive [none]";
+        }
     }
 
     private sealed class DriveComboBoxItem
@@ -879,12 +1029,33 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void DriveSelectComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    /// <summary>
+    /// Handles selecting a drive from the <c>Drive [...] -&gt; Select Drive</c> submenu and reloads
+    /// its thread profile and directory tree.
+    /// </summary>
+    /// <param name="sender">The clicked drive <see cref="MenuItem"/> carrying a <see cref="DriveComboBoxItem"/> tag.</param>
+    /// <param name="e">Routed click event arguments.</param>
+    private async void SelectDriveItem_Click(object sender, RoutedEventArgs e)
     {
-        if (DriveSelectComboBox.SelectedItem is DriveComboBoxItem selected)
+        if (sender is not MenuItem { Tag: DriveComboBoxItem selected }
+            || _activeOperation != ActiveOperationKind.None
+            || _isRefreshingDrives)
         {
-            await LoadSelectedDriveAsync(selected.Drive);
+            return;
         }
+
+        UpdateActiveDriveMenuState(selected);
+        await LoadSelectedDriveAsync(selected.Drive);
+    }
+
+    /// <summary>
+    /// Re-scans connected drives while preserving the currently selected drive when it is still present.
+    /// </summary>
+    /// <param name="sender">The <c>Refresh Drives</c> menu item.</param>
+    /// <param name="e">Routed click event arguments.</param>
+    private async void RefreshDrivesMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        await RefreshDrivesAsync(_selectedDriveItem?.Drive.Name);
     }
 
     /// <summary>
@@ -991,20 +1162,20 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Formats the <see cref="ExistingShaActionsHeaderItem"/> label for a known count of existing
+    /// Formats the <see cref="ExistingShaFilesMenuItem"/> submenu header for a known count of existing
     /// <c>.sha256</c> manifest files.
     /// </summary>
     /// <param name="count">The number of <c>.sha256</c> files discovered in the current selection.</param>
-    /// <returns>A concise header string distinguishing manifest files from individual file entries.</returns>
+    /// <returns>A concise menu header distinguishing manifest files from individual file entries.</returns>
     private static string FormatExistingShaActionsHeader(int count) => count switch
     {
-        0 => "No .sha256 files found — actions...",
-        1 => "1 .sha256 file found — actions...",
-        _ => $"{count:N0} .sha256 files found — actions..."
+        0 => "_Existing .SHA256 Files (none found)",
+        1 => "_Existing .SHA256 Files (1 found)",
+        _ => $"_Existing .SHA256 Files ({count:N0} found)"
     };
 
     /// <summary>
-    /// Updates <see cref="ExistingShaActionsHeaderItem"/> on the UI thread during an active Create/Update run
+    /// Updates <see cref="ExistingShaFilesMenuItem"/> on the UI thread during an active Create/Update run
     /// using the pre-run baseline count (when known) plus newly created <c>.sha256</c> manifests.
     /// </summary>
     /// <param name="baselineCount">The pre-run existing manifest count, or <see langword="null"/> if the initial count had not completed.</param>
@@ -1015,18 +1186,17 @@ public partial class MainWindow : Window
         {
             int liveTotal = baselineCount.Value + newlyCreatedCount;
             _lastExistingShaCount = liveTotal;
-            ExistingShaActionsHeaderItem.Content = FormatExistingShaActionsHeader(liveTotal);
+            ExistingShaFilesMenuItem.Header = FormatExistingShaActionsHeader(liveTotal);
         }
         else if (newlyCreatedCount > 0)
         {
-            string fileUnit = newlyCreatedCount == 1 ? "file" : "files";
-            ExistingShaActionsHeaderItem.Content = $"+{newlyCreatedCount:N0} .sha256 {fileUnit} created — actions...";
+            ExistingShaFilesMenuItem.Header = $"_Existing .SHA256 Files (+{newlyCreatedCount:N0} created)";
         }
     }
 
     /// <summary>
     /// Schedules a debounced, lazy background scan counting existing ShaUtils <c>.sha256</c> files
-    /// and scanned directories in the current selection, updating <see cref="ExistingShaActionsHeaderItem"/>
+    /// and scanned directories in the current selection, updating <see cref="ExistingShaFilesMenuItem"/>
     /// at most every 500 ms.
     /// </summary>
     private async void ScheduleExistingShaCountRefresh()
@@ -1038,11 +1208,11 @@ public partial class MainWindow : Window
         var (recursiveDirs, singleDirs) = CollectCheckedCountTargets();
         if (recursiveDirs.Count == 0 && singleDirs.Count == 0)
         {
-            ExistingShaActionsHeaderItem.Content = "Existing .sha256 file actions (none selected)";
+            ExistingShaFilesMenuItem.Header = "_Existing .SHA256 Files (none selected)";
             return;
         }
 
-        ExistingShaActionsHeaderItem.Content = "Counting .sha256 files...";
+        ExistingShaFilesMenuItem.Header = "_Existing .SHA256 Files (counting...)";
         var cts = new CancellationTokenSource();
         _shaCountCts = cts;
         CancellationToken token = cts.Token;
@@ -1052,8 +1222,8 @@ public partial class MainWindow : Window
             if (generation == _shaCountGeneration)
             {
                 string dirUnit = update.ScannedDirs == 1 ? "dir" : "dirs";
-                ExistingShaActionsHeaderItem.Content =
-                    $"Counting .sha256 files ({update.ShaCount:N0} found, {update.ScannedDirs:N0} {dirUnit}...)";
+                ExistingShaFilesMenuItem.Header =
+                    $"_Existing .SHA256 Files (counting: {update.ShaCount:N0} found, {update.ScannedDirs:N0} {dirUnit}...)";
             }
         });
 
@@ -1066,7 +1236,7 @@ public partial class MainWindow : Window
             if (generation == _shaCountGeneration)
             {
                 _lastExistingShaCount = finalCount;
-                ExistingShaActionsHeaderItem.Content = FormatExistingShaActionsHeader(finalCount);
+                ExistingShaFilesMenuItem.Header = FormatExistingShaActionsHeader(finalCount);
             }
         }
         catch (OperationCanceledException)
@@ -1077,7 +1247,7 @@ public partial class MainWindow : Window
         {
             if (generation == _shaCountGeneration)
             {
-                ExistingShaActionsHeaderItem.Content = "Existing .sha256 file actions...";
+                ExistingShaFilesMenuItem.Header = "_Existing .SHA256 Files";
             }
         }
     }
@@ -1242,15 +1412,15 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// Probes readiness, storage metadata, and saved benchmark settings off the UI thread for
-    /// <paramref name="selectedDrive"/>, updates the thread dropdown, and populates the directory tree.
+    /// <paramref name="selectedDrive"/>, updates the thread count menu, and populates the directory tree.
     /// </summary>
-    /// <param name="selectedDrive">The drive selected in <see cref="DriveSelectComboBox"/>.</param>
+    /// <param name="selectedDrive">The drive selected from <c>Drive [...] -&gt; Select Drive</c>.</param>
     private async Task LoadSelectedDriveAsync(DriveInfo selectedDrive)
     {
         DismissRightClickNotice();
         CancelExistingShaCountScan();
         _lastExistingShaCount = null;
-        ExistingShaActionsHeaderItem.Content = "Existing .sha256 file actions (none selected)";
+        ExistingShaFilesMenuItem.Header = "_Existing .SHA256 Files (none selected)";
 
         bool isReady = await Task.Run(() =>
         {
@@ -1266,13 +1436,13 @@ public partial class MainWindow : Window
 
         if (!isReady)
         {
-            BenchmarkButton.IsEnabled = false;
+            BenchmarkDriveMenuItem.IsEnabled = false;
             LogMessage($"Drive '{selectedDrive.Name}' is not ready or not accessible.");
             SelectedItemsTreeView.ItemsSource = null;
             return;
         }
 
-        BenchmarkButton.IsEnabled = true;
+        BenchmarkDriveMenuItem.IsEnabled = true;
         await ApplyDriveThreadProfileAsync(selectedDrive);
 
         SelectedItemsTreeView.ItemsSource = null;
@@ -1284,29 +1454,99 @@ public partial class MainWindow : Window
         return Math.Max(1, Environment.ProcessorCount - 2);
     }
 
-    private void InitializeThreadCountComboBox()
+    /// <summary>
+    /// Populates <see cref="ThreadCountMenuItem"/> with an Auto reset action followed by
+    /// every valid thread count from <c>1</c> through <see cref="GetSystemMaxThreads"/>.
+    /// </summary>
+    private void InitializeThreadCountMenu()
     {
         int maxThreads = GetSystemMaxThreads();
+        ThreadCountMenuItem.Items.Clear();
 
-        ThreadCountComboBox.ItemsSource = Enumerable.Range(1, maxThreads).ToList();
-        ThreadCountComboBox.SelectedItem = maxThreads;
+        var autoItem = new MenuItem
+        {
+            Header = "_Auto (Reset to Benchmarked / Default)"
+        };
+        autoItem.Click += ThreadCountAuto_Click;
+        ThreadCountMenuItem.Items.Add(autoItem);
+        ThreadCountMenuItem.Items.Add(new Separator());
+
+        for (int i = 1; i <= maxThreads; i++)
+        {
+            var countItem = new MenuItem
+            {
+                Header = i == 1 ? "1 Thread" : $"{i} Threads",
+                Tag = i
+            };
+            countItem.Click += ThreadCountOption_Click;
+            ThreadCountMenuItem.Items.Add(countItem);
+        }
+
+        SetSelectedThreadCount(maxThreads);
+    }
+
+    /// <summary>
+    /// Updates the active thread count, submenu header label, and checkmark state across <see cref="ThreadCountMenuItem"/>.
+    /// </summary>
+    /// <param name="threadCount">Desired concurrency level; clamped to <c>[1, GetSystemMaxThreads()]</c>.</param>
+    private void SetSelectedThreadCount(int threadCount)
+    {
+        _selectedThreadCount = Math.Clamp(threadCount, 1, GetSystemMaxThreads());
+        ThreadCountMenuItem.Header = $"_Thread Count [{_selectedThreadCount}]";
+
+        foreach (object entry in ThreadCountMenuItem.Items)
+        {
+            if (entry is MenuItem { Tag: int count } item)
+            {
+                item.IsChecked = count == _selectedThreadCount;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Resets the active thread count to the selected drive's saved benchmark result or OS-informed default.
+    /// </summary>
+    /// <param name="sender">The <c>Auto</c> menu item.</param>
+    /// <param name="e">Routed click event arguments.</param>
+    private async void ThreadCountAuto_Click(object sender, RoutedEventArgs e)
+    {
+        if (_activeOperation != ActiveOperationKind.None)
+        {
+            return;
+        }
+
+        if (_selectedDriveItem?.Drive is not { IsReady: true } drive)
+        {
+            LogMessage("Please select a ready drive before resetting thread count.");
+            return;
+        }
+
+        await ApplyDriveThreadProfileAsync(drive);
+    }
+
+    /// <summary>
+    /// Applies a manually selected thread count from <see cref="ThreadCountMenuItem"/>.
+    /// </summary>
+    /// <param name="sender">The clicked numeric thread menu item carrying an <see cref="int"/> tag.</param>
+    /// <param name="e">Routed click event arguments.</param>
+    private void ThreadCountOption_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is MenuItem { Tag: int count })
+        {
+            SetSelectedThreadCount(count);
+            string unit = count == 1 ? "thread" : "threads";
+            LogMessage($"Thread count manually set to {count} {unit}.");
+        }
     }
 
     private int GetSelectedThreadCountClamped()
     {
-        int maxThreads = GetSystemMaxThreads();
-
-        return ThreadCountComboBox.SelectedItem switch
-        {
-            int selected => Math.Clamp(selected, 1, maxThreads),
-            string s when int.TryParse(s, out int parsed) => Math.Clamp(parsed, 1, maxThreads),
-            _ => maxThreads
-        };
+        return Math.Clamp(_selectedThreadCount, 1, GetSystemMaxThreads());
     }
 
     /// <summary>
     /// Detects the selected drive's storage media type via Windows storage metadata off the UI thread
-    /// and sets <see cref="ThreadCountComboBox"/> to either the previously saved benchmark result or the
+    /// and sets <see cref="ThreadCountMenuItem"/> to either the previously saved benchmark result or the
     /// OS-informed default thread count.
     /// </summary>
     /// <param name="selectedDrive">The ready drive currently selected by the user.</param>
@@ -1325,15 +1565,15 @@ public partial class MainWindow : Window
         if (saved != null)
         {
             int restoredThreads = Math.Clamp(saved.RecommendedThreads, 1, systemMax);
-            ThreadCountComboBox.SelectedItem = restoredThreads;
+            SetSelectedThreadCount(restoredThreads);
             double savedMbPerSec = saved.PeakBytesPerSecond / (1024.0 * 1024.0);
             LogMessageBold($"{driveLabel} [{storageInfo.Description}] — restored benchmarked thread count: {restoredThreads} ({savedMbPerSec:F1} MB/s).");
             return;
         }
 
-        ThreadCountComboBox.SelectedItem = storageInfo.SuggestedThreads;
+        SetSelectedThreadCount(storageInfo.SuggestedThreads);
         string threadWord = storageInfo.SuggestedThreads == 1 ? "thread" : "threads";
-        LogMessageBold($"{driveLabel} [{storageInfo.Description}] detected. Default set to {storageInfo.SuggestedThreads} {threadWord} (system max={systemMax}). Click Benchmark to measure optimal concurrency.");
+        LogMessageBold($"{driveLabel} [{storageInfo.Description}] detected. Default set to {storageInfo.SuggestedThreads} {threadWord} (system max={systemMax}). Use Drive -> Benchmark Selected Drive to measure optimal concurrency.");
     }
 
     /// <summary>
@@ -1342,7 +1582,7 @@ public partial class MainWindow : Window
     /// </summary>
     private async void BenchmarkButton_Click(object sender, RoutedEventArgs e)
     {
-        if (DriveSelectComboBox.SelectedItem is not DriveComboBoxItem selected || !selected.Drive.IsReady)
+        if (_selectedDriveItem is not { Drive.IsReady: true } selected)
         {
             LogMessage("Please select a ready drive before running the benchmark.");
             return;
@@ -1382,7 +1622,7 @@ public partial class MainWindow : Window
             }
 
             DriveBenchmark.SaveBenchmarkResult(selectedDrive.Name, storageInfo, result);
-            ThreadCountComboBox.SelectedItem = result.RecommendedThreads;
+            SetSelectedThreadCount(result.RecommendedThreads);
 
             double peakMbPerSec = result.PeakBytesPerSecond / (1024.0 * 1024.0);
             string cacheNote = result.UsedCacheBypass ? "uncached" : "buffered fallback";
@@ -1394,12 +1634,12 @@ public partial class MainWindow : Window
         }
         catch (OperationCanceledException)
         {
-            ThreadCountComboBox.SelectedItem = previousThreadCount;
+            SetSelectedThreadCount(previousThreadCount);
             LogMessage($"Benchmark canceled by the user. Restored previous thread count ({previousThreadCount}).");
         }
         catch (Exception ex)
         {
-            ThreadCountComboBox.SelectedItem = previousThreadCount;
+            SetSelectedThreadCount(previousThreadCount);
             LogMessage($"Error during benchmark on {driveLabel}: {ex.Message}");
         }
         finally
@@ -1472,24 +1712,24 @@ public partial class MainWindow : Window
         }
 
         bool enableControls = !isRunning;
-        DriveSelectComboBox.IsEnabled = enableControls;
-        ThreadCountComboBox.IsEnabled = enableControls;
-        BenchmarkButton.IsEnabled = enableControls;
-        BenchmarkButton.Content = isRunning ? "Benchmarking..." : "Benchmark";
-        CreateButton.IsEnabled = enableControls;
-        SkipExistingShaEntriesCheckBox.IsEnabled = enableControls;
-        VerifyButton.IsEnabled = enableControls;
-        CompareFoldersButton.IsEnabled = enableControls;
-        CountEntriesButton.IsEnabled = enableControls;
-        NewFileActionComboBox.IsEnabled = enableControls;
-        ExistingShaFileActionsComboBox.IsEnabled = enableControls;
+        SelectDriveMenuItem.IsEnabled = enableControls;
+        RefreshDrivesMenuItem.IsEnabled = enableControls;
+        ThreadCountMenuItem.IsEnabled = enableControls;
+        BenchmarkDriveMenuItem.IsEnabled = enableControls;
+        BenchmarkDriveMenuItem.Header = isRunning ? "Benchmarking..." : "_Benchmark Selected Drive";
+        CreateMenuItem.IsEnabled = enableControls;
+        SkipExistingShaMenuItem.IsEnabled = enableControls;
+        SkipLargeFilesMenuItem.IsEnabled = enableControls;
+        VerifyMenuItem.IsEnabled = enableControls;
+        CompareFoldersMenuItem.IsEnabled = enableControls;
+        CountEntriesMenuItem.IsEnabled = enableControls;
+        HideNewShaFilesMenuItem.IsEnabled = enableControls;
+        ExistingShaFilesMenuItem.IsEnabled = enableControls;
 
-        CancelOperationButton.IsEnabled = isRunning;
+        CancelOperationMenuItem.IsEnabled = isRunning;
         if (!isRunning)
         {
-            CancelOperationButton.Content = "Cancel Operation";
-            CancelOperationButton.ClearValue(BackgroundProperty);
-            CancelOperationButton.ClearValue(ForegroundProperty);
+            CancelOperationMenuItem.Header = "Cancel _Operation";
         }
 
         Application.Current.Dispatcher.Invoke(() => { }, DispatcherPriority.Render);
@@ -1529,9 +1769,10 @@ public partial class MainWindow : Window
         {
             DismissRightClickNotice();
             CancelExistingShaCountScan();
-            DriveSelectComboBox.IsEnabled = false;
-            ThreadCountComboBox.IsEnabled = false;
-            BenchmarkButton.IsEnabled = false;
+            SelectDriveMenuItem.IsEnabled = false;
+            RefreshDrivesMenuItem.IsEnabled = false;
+            ThreadCountMenuItem.IsEnabled = false;
+            BenchmarkDriveMenuItem.IsEnabled = false;
             _totalFilesProcessed = 0;
             InitializeWorkerSlots(workerCount);
             OverallProgressBar.IsIndeterminate = false;
@@ -1540,34 +1781,35 @@ public partial class MainWindow : Window
             OverallProgressText.Text = "Preparing...";
             SelectedItemsTreeView.Visibility = Visibility.Collapsed;
             ProgressViewGrid.Visibility = Visibility.Visible;
-            CreateButton.IsEnabled = false;
-            SkipExistingShaEntriesCheckBox.IsEnabled = false;
-            VerifyButton.IsEnabled = false;
-            CompareFoldersButton.IsEnabled = false;
-            CountEntriesButton.IsEnabled = false;
-            NewFileActionComboBox.IsEnabled = false;
-            ExistingShaFileActionsComboBox.IsEnabled = false;
-            CancelOperationButton.IsEnabled = true;
+            CreateMenuItem.IsEnabled = false;
+            SkipExistingShaMenuItem.IsEnabled = false;
+            SkipLargeFilesMenuItem.IsEnabled = false;
+            VerifyMenuItem.IsEnabled = false;
+            CompareFoldersMenuItem.IsEnabled = false;
+            CountEntriesMenuItem.IsEnabled = false;
+            HideNewShaFilesMenuItem.IsEnabled = false;
+            ExistingShaFilesMenuItem.IsEnabled = false;
+            CancelOperationMenuItem.IsEnabled = true;
         }
         else
         {
-            DriveSelectComboBox.IsEnabled = true;
-            ThreadCountComboBox.IsEnabled = true;
-            BenchmarkButton.IsEnabled = DriveSelectComboBox.SelectedItem is DriveComboBoxItem item && item.Drive.IsReady;
+            SelectDriveMenuItem.IsEnabled = true;
+            RefreshDrivesMenuItem.IsEnabled = true;
+            ThreadCountMenuItem.IsEnabled = true;
+            BenchmarkDriveMenuItem.IsEnabled = _selectedDriveItem is { Drive.IsReady: true };
             OverallProgressBar.IsIndeterminate = false;
             ProgressViewGrid.Visibility = Visibility.Collapsed;
             SelectedItemsTreeView.Visibility = Visibility.Visible;
-            CreateButton.IsEnabled = true;
-            SkipExistingShaEntriesCheckBox.IsEnabled = true;
-            VerifyButton.IsEnabled = true;
-            CompareFoldersButton.IsEnabled = true;
-            CountEntriesButton.IsEnabled = true;
-            NewFileActionComboBox.IsEnabled = true;
-            ExistingShaFileActionsComboBox.IsEnabled = true;
-            CancelOperationButton.IsEnabled = false;
-            CancelOperationButton.Content = "Cancel Operation";
-            CancelOperationButton.ClearValue(BackgroundProperty);
-            CancelOperationButton.ClearValue(ForegroundProperty);
+            CreateMenuItem.IsEnabled = true;
+            SkipExistingShaMenuItem.IsEnabled = true;
+            SkipLargeFilesMenuItem.IsEnabled = true;
+            VerifyMenuItem.IsEnabled = true;
+            CompareFoldersMenuItem.IsEnabled = true;
+            CountEntriesMenuItem.IsEnabled = true;
+            HideNewShaFilesMenuItem.IsEnabled = true;
+            ExistingShaFilesMenuItem.IsEnabled = true;
+            CancelOperationMenuItem.IsEnabled = false;
+            CancelOperationMenuItem.Header = "Cancel _Operation";
         }
         Application.Current.Dispatcher.Invoke(() => { }, DispatcherPriority.Render);
     }
@@ -1640,9 +1882,9 @@ public partial class MainWindow : Window
         var hashingErrorDetails = new ConcurrentBag<string>();
         int? baselineShaCount = _lastExistingShaCount;
         CancelExistingShaCountScan();
-        bool makeHidden = NewFileActionComboBox.SelectedIndex == 0;
-        bool skipExistingEntries = SkipExistingShaEntriesCheckBox.IsChecked ?? false;
-        bool skipLargeFiles = SkipLargeFilesCheckBox.IsChecked ?? false;
+        bool makeHidden = HideNewShaFilesMenuItem.IsChecked;
+        bool skipExistingEntries = SkipExistingShaMenuItem.IsChecked;
+        bool skipLargeFiles = SkipLargeFilesMenuItem.IsChecked;
         IProgress<ProgressReport> progress = new Progress<ProgressReport>(report =>
         {
             switch (report.Type)
@@ -1950,7 +2192,7 @@ public partial class MainWindow : Window
             }
 
             ReportErrors("Processing", hashingErrorDetails);
-            if (DriveSelectComboBox.SelectedItem is DriveComboBoxItem selectedDriveItem)
+            if (_selectedDriveItem is { } selectedDriveItem)
             {
                 await RefreshTreeView(selectedDriveItem.Drive.Name);
             }
@@ -2031,7 +2273,7 @@ public partial class MainWindow : Window
         int totalFilesToProcess = 0;
         long totalBytesToProcess = 0;
         long overallBytesProcessed = 0;
-        bool skipLargeFiles = SkipLargeFilesCheckBox.IsChecked ?? false;
+        bool skipLargeFiles = SkipLargeFilesMenuItem.IsChecked;
 
         IProgress<ProgressReport> progress = new Progress<ProgressReport>(report =>
         {
@@ -2462,18 +2704,34 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void ExistingShaFileActionsComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    /// <summary>
+    /// Handles Hide, Unhide, and Delete actions on existing <c>.sha256</c> manifest files
+    /// triggered from the <c>Actions -&gt; Existing .SHA256 Files</c> submenu.
+    /// </summary>
+    /// <param name="sender">The clicked submenu item whose <see cref="FrameworkElement.Tag"/> encodes the action (<c>"1"</c>, <c>"2"</c>, or <c>"3"</c>).</param>
+    /// <param name="e">Routed click event arguments.</param>
+    private async void ExistingShaFileActionMenuItem_Click(object sender, RoutedEventArgs e)
     {
-        if (ExistingShaFileActionsComboBox.SelectedIndex <= 0)
+        if (sender is not MenuItem { Tag: string tag } || !int.TryParse(tag, out int selectedActionIndex))
         {
             return;
         }
 
-        var selectedActionIndex = ExistingShaFileActionsComboBox.SelectedIndex;
-        var actionText = ((ComboBoxItem)ExistingShaFileActionsComboBox.SelectedItem).Content.ToString() ?? "perform this action";
+        string actionText = selectedActionIndex switch
+        {
+            1 => "Make existing .SHA256 files HIDDEN",
+            2 => "Make existing .SHA256 files VISIBLE",
+            3 => "DELETE all existing .SHA256 files",
+            _ => string.Empty
+        };
+
+        if (string.IsNullOrEmpty(actionText))
+        {
+            return;
+        }
+
         if (!ConfirmLiveSystemDriveOperation(actionText))
         {
-            ExistingShaFileActionsComboBox.SelectedIndex = 0;
             return;
         }
         string countNote = _lastExistingShaCount.HasValue
@@ -2494,7 +2752,6 @@ public partial class MainWindow : Window
         if (result != MessageBoxResult.OK)
         {
             LogMessage("Action canceled by user.");
-            ExistingShaFileActionsComboBox.SelectedIndex = 0;
             return;
         }
 
@@ -2598,9 +2855,9 @@ public partial class MainWindow : Window
             }, token);
             LogMessage($"Action '{actionText}' complete. Total .SHA256 files affected: {filesAffected}.");
             ReportErrors("File Action", errorDetails);
-            if (DriveSelectComboBox.SelectedItem is DriveInfo selectedDrive)
+            if (_selectedDriveItem != null)
             {
-                await RefreshTreeView(selectedDrive.Name);
+                await RefreshTreeView(_selectedDriveItem.Drive.Name);
             }
         }
         catch (OperationCanceledException)
@@ -2620,7 +2877,6 @@ public partial class MainWindow : Window
             _activeOperation = ActiveOperationKind.None;
             _cancellationTokenSource?.Dispose();
             _cancellationTokenSource = null;
-            ExistingShaFileActionsComboBox.SelectedIndex = 0;
             ScheduleExistingShaCountRefresh();
         }
     }
@@ -2637,7 +2893,7 @@ public partial class MainWindow : Window
         _cancellationTokenSource = new CancellationTokenSource();
         var token = _cancellationTokenSource.Token;
         var stopwatch = Stopwatch.StartNew();
-        bool skipLargeFiles = SkipLargeFilesCheckBox.IsChecked ?? false;
+        bool skipLargeFiles = SkipLargeFilesMenuItem.IsChecked;
 
         try
         {
@@ -2983,7 +3239,7 @@ public partial class MainWindow : Window
                 }
 
                 bool skipLargeFiles = false;
-                Application.Current.Dispatcher.Invoke(() => skipLargeFiles = SkipLargeFilesCheckBox.IsChecked ?? false);
+                Application.Current.Dispatcher.Invoke(() => skipLargeFiles = SkipLargeFilesMenuItem.IsChecked);
 
                 await Task.Run(async () =>
                 {
@@ -3898,8 +4154,8 @@ public partial class MainWindow : Window
             || _isPreHashingPhase)
         {
             _cancellationTokenSource?.Cancel();
-            CancelOperationButton.Content = "Canceling...";
-            CancelOperationButton.IsEnabled = false;
+            CancelOperationMenuItem.Header = "Canceling...";
+            CancelOperationMenuItem.IsEnabled = false;
             LogMessage(_activeOperation == ActiveOperationKind.Benchmark
                 ? "Benchmark cancellation requested..."
                 : "Operation cancellation requested...");
@@ -3911,8 +4167,8 @@ public partial class MainWindow : Window
         {
             _cancellationState = CancellationState.ForcedCancelRequested;
             _forceCancellationTokenSource?.Cancel();
-            CancelOperationButton.Content = "Aborting...";
-            CancelOperationButton.IsEnabled = false;
+            CancelOperationMenuItem.Header = "Aborting...";
+            CancelOperationMenuItem.IsEnabled = false;
             LogMessage(_saveProgressOnCancel
                 ? "Aborting active file(s) immediately (completed hashes will still be saved)..."
                 : "Aborting active file(s) immediately (progress from this run will be discarded)...");
@@ -3982,8 +4238,8 @@ public partial class MainWindow : Window
             _cancellationTokenSource?.Cancel();
             _forceCancellationTokenSource?.Cancel();
             _pauseGate?.Set();
-            CancelOperationButton.Content = "Aborting...";
-            CancelOperationButton.IsEnabled = false;
+            CancelOperationMenuItem.Header = "Aborting...";
+            CancelOperationMenuItem.IsEnabled = false;
             LogMessage(_saveProgressOnCancel
                 ? "Aborting active file(s) immediately (completed hashes will be saved)..."
                 : "Aborting active file(s) immediately (discarding progress from this run)...");
@@ -3993,9 +4249,7 @@ public partial class MainWindow : Window
             _cancellationState = CancellationState.GracefulCancelRequested;
             _cancellationTokenSource?.Cancel();
             _pauseGate?.Set();
-            CancelOperationButton.Content = "Abort Now";
-            CancelOperationButton.SetResourceReference(BackgroundProperty, "CancelActiveBrush");
-            CancelOperationButton.SetResourceReference(ForegroundProperty, "CancelActiveTextBrush");
+            CancelOperationMenuItem.Header = "Abort _Now";
             LogMessage(_saveProgressOnCancel
                 ? "Stopping after active file(s) finish (completed hashes will be saved)..."
                 : "Stopping after active file(s) finish (progress from this run will be discarded)...");
@@ -4807,19 +5061,93 @@ public partial class MainWindow : Window
             : item?.ToString() ?? string.Empty;
     }
 
-    private void ThemeComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    /// <summary>
+    /// Updates the mutually exclusive checkmarks under <c>Settings -&gt; Theme</c>.
+    /// </summary>
+    /// <param name="theme">The currently active application theme.</param>
+    private void UpdateThemeMenuChecks(AppTheme theme)
     {
-        if (_isInitializingThemeSelector)
-        {
-            return;
-        }
+        ThemeLightMenuItem.IsChecked = theme == AppTheme.Light;
+        ThemeMediumMenuItem.IsChecked = theme == AppTheme.Medium;
+        ThemeDarkMenuItem.IsChecked = theme == AppTheme.Dark;
+    }
 
-        if (ThemeComboBox.SelectedItem is ComboBoxItem item &&
-            item.Tag is string tag &&
+    /// <summary>
+    /// Applies and persists the theme selected from the <c>Settings -&gt; Theme</c> submenu.
+    /// </summary>
+    /// <param name="sender">The clicked theme menu item carrying an <see cref="AppTheme"/> tag name.</param>
+    /// <param name="e">Routed click event arguments.</param>
+    private void ThemeMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is MenuItem { Tag: string tag } &&
             Enum.TryParse<AppTheme>(tag, out var selectedTheme))
         {
             ThemeManager.ApplyTheme(selectedTheme);
             ThemeManager.SaveTheme(selectedTheme);
+            UpdateThemeMenuChecks(selectedTheme);
+        }
+    }
+
+    /// <summary>
+    /// Closes the main window in response to <c>File -&gt; Exit</c>.
+    /// </summary>
+    /// <param name="sender">The <c>Exit</c> menu item.</param>
+    /// <param name="e">Routed click event arguments.</param>
+    private void ExitMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        Close();
+    }
+
+    /// <summary>
+    /// Displays application version, runtime, and feature summary details for <c>Help -&gt; About ShaUtils</c>.
+    /// </summary>
+    /// <param name="sender">The <c>About ShaUtils</c> menu item.</param>
+    /// <param name="e">Routed click event arguments.</param>
+    private void AboutMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        string message =
+            $"{_baseTitle}\n" +
+            $"Runtime: {RuntimeInformation.FrameworkDescription}\n\n" +
+            "A Windows toolkit for creating, updating, verifying, counting, and comparing .sha256 hash files with multi-threaded drive benchmarking.";
+
+        ThemedMessageBox.Show(
+            this,
+            message,
+            "About ShaUtils",
+            MessageBoxButton.OK,
+            MessageBoxImage.Information);
+    }
+
+    /// <summary>
+    /// Routes global keyboard shortcuts declared in the menu bar (<c>F5</c>, <c>Ctrl+S</c>, and <c>Ctrl+C</c>).
+    /// </summary>
+    /// <param name="sender">The main window.</param>
+    /// <param name="e">Keyboard event arguments.</param>
+    private async void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.F5 && Keyboard.Modifiers == ModifierKeys.None)
+        {
+            if (RefreshDrivesMenuItem.IsEnabled)
+            {
+                e.Handled = true;
+                await RefreshDrivesAsync(_selectedDriveItem?.Drive.Name);
+            }
+        }
+        else if (e.Key == Key.S && Keyboard.Modifiers == ModifierKeys.Control)
+        {
+            if (SaveSessionLogMenuItem.IsEnabled)
+            {
+                e.Handled = true;
+                SaveSessionLog_Click(sender, e);
+            }
+        }
+        else if (e.Key == Key.C && Keyboard.Modifiers == ModifierKeys.Control)
+        {
+            if (StatusLogListBox.SelectedItems.Count > 0 || StatusLogListBox.IsKeyboardFocusWithin)
+            {
+                e.Handled = true;
+                CopySelectedRowsToClipboard_Click(sender, e);
+            }
         }
     }
 
@@ -5224,10 +5552,9 @@ public partial class MainWindow : Window
             bool installed = shortcutExists && exeExists;
             bool runningFromInstalled = IsRunningFromInstalledPath();
 
-            AddToStartMenuItem.IsEnabled = !installed;
-            UpdateStartMenuItem.IsEnabled = installed && !runningFromInstalled;
-            RemoveFromStartMenuItem.IsEnabled = installed;
-            StartMenuComboBox.SelectedIndex = 0;
+            AddToStartMenuMenuItem.IsEnabled = !installed;
+            UpdateStartMenuMenuItem.IsEnabled = installed && !runningFromInstalled;
+            RemoveFromStartMenuMenuItem.IsEnabled = installed;
         }
         catch (Exception ex)
         {
@@ -5235,28 +5562,34 @@ public partial class MainWindow : Window
         }
     }
 
-    private void StartMenuComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    /// <summary>
+    /// Starts Start Menu installation from <c>File -&gt; Start Menu Integration -&gt; Add to Start Menu</c>.
+    /// </summary>
+    /// <param name="sender">The clicked menu item.</param>
+    /// <param name="e">Routed click event arguments.</param>
+    private void AddToStartMenuMenuItem_Click(object sender, RoutedEventArgs e)
     {
-        if (StartMenuComboBox.SelectedIndex <= 0)
-        {
-            return;
-        }
+        InstallStartMenuShortcut();
+    }
 
-        int actionIndex = StartMenuComboBox.SelectedIndex;
-        StartMenuComboBox.SelectedIndex = 0;
+    /// <summary>
+    /// Updates the installed Start Menu copy from <c>File -&gt; Start Menu Integration -&gt; Update Start Menu Version</c>.
+    /// </summary>
+    /// <param name="sender">The clicked menu item.</param>
+    /// <param name="e">Routed click event arguments.</param>
+    private void UpdateStartMenuMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        UpdateStartMenuVersion();
+    }
 
-        switch (actionIndex)
-        {
-            case 1:
-                InstallStartMenuShortcut();
-                break;
-            case 2:
-                UpdateStartMenuVersion();
-                break;
-            case 3:
-                UninstallStartMenuShortcut();
-                break;
-        }
+    /// <summary>
+    /// Removes the Start Menu shortcut and installed copy from <c>File -&gt; Start Menu Integration -&gt; Remove from Start Menu</c>.
+    /// </summary>
+    /// <param name="sender">The clicked menu item.</param>
+    /// <param name="e">Routed click event arguments.</param>
+    private void RemoveFromStartMenuMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        UninstallStartMenuShortcut();
     }
 
     private static string GetInstalledExePath()
