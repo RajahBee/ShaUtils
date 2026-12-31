@@ -4,6 +4,19 @@ using System.Windows.Controls;
 namespace ShaUtils;
 
 /// <summary>
+/// Describes a custom action button displayed by <see cref="ThemedMessageBox.ShowCustom"/>.
+/// </summary>
+/// <param name="Label">Text displayed on the button.</param>
+/// <param name="Result">Result value returned when the button is clicked.</param>
+/// <param name="IsDefault"><see langword="true"/> to activate this button when the user presses Enter.</param>
+/// <param name="IsCancel"><see langword="true"/> to activate this button when the user presses Esc or closes the dialog.</param>
+public sealed record ThemedDialogButton(
+    string Label,
+    MessageBoxResult Result,
+    bool IsDefault = false,
+    bool IsCancel = false);
+
+/// <summary>
 /// A theme-aware replacement for <see cref="MessageBox"/> that inherits ShaUtils theme brushes and title bar styling.
 /// </summary>
 public partial class ThemedMessageBox : Window
@@ -25,6 +38,28 @@ public partial class ThemedMessageBox : Window
 
         ConfigureIcon(icon);
         ConfigureButtons(button, defaultResult);
+    }
+
+    private ThemedMessageBox(
+        string messageBoxText,
+        string caption,
+        IReadOnlyList<ThemedDialogButton> buttons,
+        MessageBoxImage icon)
+    {
+        InitializeComponent();
+        ThemeManager.ApplyWindowTitleBarTheme(this);
+
+        Title = caption;
+        MessageTextBlock.Text = messageBoxText;
+
+        // Default fallback when the user dismisses the window via the title-bar close button.
+        _result = buttons.FirstOrDefault(b => b.IsCancel)?.Result ?? MessageBoxResult.Cancel;
+
+        ConfigureIcon(icon);
+        foreach (ThemedDialogButton button in buttons)
+        {
+            AddButton(button.Label, button.Result, button.IsDefault, button.IsCancel);
+        }
     }
 
     /// <summary>
@@ -70,6 +105,42 @@ public partial class ThemedMessageBox : Window
         MessageBoxResult defaultResult = MessageBoxResult.None)
     {
         return ShowInternal(owner, messageBoxText, caption, button, icon, defaultResult);
+    }
+
+    /// <summary>
+    /// Displays a themed message box with caller-defined button labels and results.
+    /// </summary>
+    /// <param name="owner">Optional owner window; falls back to centering on screen if <see langword="null"/> or not visible.</param>
+    /// <param name="messageBoxText">The message text to display.</param>
+    /// <param name="caption">The window title.</param>
+    /// <param name="buttons">Ordered list of buttons to render from left to right.</param>
+    /// <param name="icon">The status icon to display.</param>
+    /// <returns>
+    /// The <see cref="MessageBoxResult"/> of the clicked button, or the first cancel button's result
+    /// (falling back to <see cref="MessageBoxResult.Cancel"/>) if the window is closed via the title bar.
+    /// </returns>
+    /// <exception cref="ArgumentNullException"><paramref name="buttons"/> is <see langword="null"/>.</exception>
+    public static MessageBoxResult ShowCustom(
+        Window? owner,
+        string messageBoxText,
+        string caption,
+        IReadOnlyList<ThemedDialogButton> buttons,
+        MessageBoxImage icon = MessageBoxImage.None)
+    {
+        ArgumentNullException.ThrowIfNull(buttons);
+
+        var dialog = new ThemedMessageBox(messageBoxText, caption, buttons, icon);
+        if (owner != null && owner.IsLoaded && owner.IsVisible)
+        {
+            dialog.Owner = owner;
+        }
+        else
+        {
+            dialog.WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        }
+
+        dialog.ShowDialog();
+        return dialog._result;
     }
 
     private static MessageBoxResult ShowInternal(

@@ -115,17 +115,34 @@ public static partial class DriveBenchmark
     private const uint BusTypeSpaces = 16;
     private const uint BusTypeNvme = 17;
 
+    private const int ErrorFileNotFound = 2;
+    private const int ErrorPathNotFound = 3;
+    private const int ErrorAccessDenied = 5;
+    private const int ErrorSharingViolation = 32;
+    private const int ErrorLockViolation = 33;
+    private const int ErrorHandleEof = 38;
+
+    // Windows cloud Files On-Demand placeholder flags: FILE_ATTRIBUTE_OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS.
+    private const FileAttributes CloudPlaceholderAttributes =
+        FileAttributes.Offline | (FileAttributes)0x00040000 | (FileAttributes)0x00400000;
+
+    // Attributes that cause misleading buffered/compressed/cloud reads or invalid sector-aligned probing.
+    private const FileAttributes ExcludedSampleAttributes =
+        FileAttributes.ReparsePoint | FileAttributes.Compressed | FileAttributes.Encrypted | CloudPlaceholderAttributes;
+
     private const int AlignmentBytes = 4096;
     private const int BufferSizeBytes = 64 * 1024;
     private const int MaxSampleFiles = 32;
-    private const long PreferredMinFileSizeBytes = 1024 * 1024; // 1 MB
-    private const long SecondaryMinFileSizeBytes = 64 * 1024;   // 64 KB
-    private const long MaxPoolBytes = 512L * 1024 * 1024;       // 512 MB
+    private const long LargeMinFileSizeBytes = 8L * 1024 * 1024;   // 8 MB
+    private const long PreferredMinFileSizeBytes = 1024 * 1024;     // 1 MB
+    private const long SecondaryMinFileSizeBytes = 64 * 1024;       // 64 KB
+    private const long SliceChunkBytes = 8L * 1024 * 1024;          // 8 MB (aligned to 4096)
+    private const int MaxSlicesPerFile = 16;
     private const int MaxVisitedDirectories = 1500;
-    private const int MaxScanDurationMs = 2500;
-    private const int MinStepDurationMs = 1250;
+    private const int MaxScanDurationMs = 2000;
+    private const int MinStepDurationMs = 950;
     private const int MaxStepDurationMs = 3000;
-    private const long MinBytesForShortStep = 4 * 1024 * 1024;  // 4 MB
+    private const long MinBytesForShortStep = 4 * 1024 * 1024;      // 4 MB
 
     private static readonly string SettingsDirectory = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -151,6 +168,16 @@ public static partial class DriveBenchmark
         public byte IncursSeekPenalty;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeOverlappedOffset
+    {
+        public IntPtr Internal;
+        public IntPtr InternalHigh;
+        public uint Offset;
+        public uint OffsetHigh;
+        public IntPtr EventHandle;
+    }
+
     private sealed record FileSlice(string FilePath, long FileLength, long StartOffset, long EndOffset);
 
     [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
@@ -162,6 +189,18 @@ public static partial class DriveBenchmark
         uint dwCreationDisposition,
         uint dwFlagsAndAttributes,
         IntPtr hTemplateFile);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static unsafe partial bool ReadFile(
+        SafeFileHandle hFile,
+        byte* lpBuffer,
+        uint nNumberOfBytesToRead,
+        out uint lpNumberOfBytesRead,
+        NativeOverlappedOffset* lpOverlapped);
+
+    private static bool IsTransientFileAccessError(int win32Error) =>
+        win32Error is ErrorFileNotFound or ErrorPathNotFound or ErrorAccessDenied or ErrorSharingViolation or ErrorLockViolation;
 
     [LibraryImport("kernel32.dll", EntryPoint = "DeviceIoControl", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -340,32 +379,22 @@ public static partial class DriveBenchmark
     }
 
     /// <summary>
-    /// Generates the hybrid thread-count test sequence up to <paramref name="maxThreads"/>:
-    /// linear (<c>1, 2, 3, 4</c>), then +2 (<c>6, 8, 10, 12</c>), then +4 (<c>16, 20, ...</c>).
+    /// Generates the coarse power-of-2 thread-count bracket covering the full range up to <paramref name="maxThreads"/>
+    /// (for example, <c>1, 2, 4, 8, 16, 30</c> for a 30-thread system).
     /// </summary>
     /// <param name="maxThreads">Maximum allowed thread count (must be at least 1).</param>
-    /// <returns>An ascending list of distinct thread counts ending at or below <paramref name="maxThreads"/>.</returns>
+    /// <returns>An ascending list of distinct thread counts spanning <c>1</c> through <paramref name="maxThreads"/>.</returns>
     public static IReadOnlyList<int> BuildThreadSequence(int maxThreads)
     {
         int clampedMax = Math.Max(1, maxThreads);
         List<int> sequence = [];
 
-        for (int t = 1; t <= 4 && t <= clampedMax; t++)
+        for (int t = 1; t < clampedMax; t *= 2)
         {
             sequence.Add(t);
         }
 
-        for (int t = 6; t <= 12 && t <= clampedMax; t += 2)
-        {
-            sequence.Add(t);
-        }
-
-        for (int t = 16; t < clampedMax; t += 4)
-        {
-            sequence.Add(t);
-        }
-
-        if (sequence[^1] != clampedMax)
+        if (sequence.Count == 0 || sequence[^1] != clampedMax)
         {
             sequence.Add(clampedMax);
         }
@@ -374,11 +403,12 @@ public static partial class DriveBenchmark
     }
 
     /// <summary>
-    /// Evaluates whether the benchmark should terminate early due to slowdown/thrashing or diminishing returns.
+    /// Evaluates whether the coarse benchmark sweep should terminate early due to genuine thrashing or
+    /// sustained consecutive slowdowns while ignoring single-step dips above the thrashing threshold.
     /// </summary>
     /// <param name="steps">Completed benchmark steps in order of execution.</param>
     /// <param name="reason">When returning <see langword="true"/>, describes why probing stopped.</param>
-    /// <returns><see langword="true"/> if further thread counts should be skipped; otherwise, <see langword="false"/>.</returns>
+    /// <returns><see langword="true"/> if further coarse steps should be skipped; otherwise, <see langword="false"/>.</returns>
     public static bool ShouldStopEarly(IReadOnlyList<BenchmarkStepResult> steps, out string reason)
     {
         ArgumentNullException.ThrowIfNull(steps);
@@ -393,47 +423,60 @@ public static partial class DriveBenchmark
         BenchmarkStepResult current = steps[^1];
         BenchmarkStepResult previous = steps[^2];
 
-        // 1. Stop immediately when throughput drops significantly below the best measured speed (typical HDD thrashing).
-        if (bestSpeed > 0 && current.BytesPerSecond < bestSpeed * 0.92)
+        // 1. Stop immediately on classic HDD thrashing when 2 threads drop sharply below single-threaded speed.
+        if (steps.Count == 2 && current.BytesPerSecond < steps[0].BytesPerSecond * 0.85)
         {
-            reason = "slowdown detected (>8% below peak)";
+            reason = "slowdown detected (>15% drop at 2 threads)";
             return true;
         }
 
-        // 2. Stop if speed declined two steps in a row even if each drop was modest.
+        // 2. Stop at 4+ threads when throughput collapses severely below peak and is still declining.
         if (steps.Count >= 3 &&
-            current.BytesPerSecond < previous.BytesPerSecond &&
-            previous.BytesPerSecond < steps[^3].BytesPerSecond)
+            bestSpeed > 0 &&
+            current.BytesPerSecond < bestSpeed * 0.75 &&
+            current.BytesPerSecond < previous.BytesPerSecond)
+        {
+            reason = "severe slowdown detected (>25% below peak)";
+            return true;
+        }
+
+        // 3. Stop only after two consecutive meaningful drops (>3% each) so a single noisy sample never cuts off higher threads.
+        if (steps.Count >= 3 &&
+            current.BytesPerSecond < previous.BytesPerSecond * 0.97 &&
+            previous.BytesPerSecond < steps[^3].BytesPerSecond * 0.97)
         {
             reason = "two consecutive speed decreases";
             return true;
         }
 
-        // 3. Stop on plateau / diminishing returns so fast drives don't burn extra CPU threads for negligible gain.
-        double gainFromPrev = previous.BytesPerSecond > 0
-            ? (current.BytesPerSecond - previous.BytesPerSecond) / previous.BytesPerSecond
-            : 0;
+        return false;
+    }
 
-        if (current.Threads > 2 && gainFromPrev < 0.03)
+    private static string FormatThreadLabel(int threads) => threads == 1 ? "1 thread" : $"{threads} threads";
+
+    /// <summary>
+    /// Finds the nearest tested steps immediately below and above <paramref name="centerThreads"/>.
+    /// </summary>
+    private static (BenchmarkStepResult? Left, BenchmarkStepResult? Right) GetBracketNeighbors(
+        IReadOnlyList<BenchmarkStepResult> steps,
+        int centerThreads)
+    {
+        BenchmarkStepResult? left = null;
+        BenchmarkStepResult? right = null;
+
+        foreach (BenchmarkStepResult step in steps)
         {
-            reason = "throughput plateaued (<3% gain)";
-            return true;
-        }
-
-        if (steps.Count >= 3)
-        {
-            double prevGain = steps[^3].BytesPerSecond > 0
-                ? (previous.BytesPerSecond - steps[^3].BytesPerSecond) / steps[^3].BytesPerSecond
-                : 0;
-
-            if (gainFromPrev < 0.05 && prevGain < 0.05)
+            if (step.Threads < centerThreads && (left == null || step.Threads > left.Threads))
             {
-                reason = "diminishing returns (<5% gain for two steps)";
-                return true;
+                left = step;
+            }
+            else if (step.Threads > centerThreads && (right == null || step.Threads < right.Threads))
+            {
+                right = step;
             }
         }
 
-        return false;
+        return (left, right);
     }
 
     /// <summary>
@@ -469,6 +512,11 @@ public static partial class DriveBenchmark
     /// <param name="excludedFileNames">File names to skip during discovery.</param>
     /// <param name="progress">Optional progress reporter receiving human-readable log lines after each step.</param>
     /// <param name="cancellationToken">Token used to cancel discovery or benchmarking immediately.</param>
+    /// <param name="requiredThreadCount">
+    /// Optional thread count guaranteed to be measured even if omitted by the sweep sequence or skipped by early stopping.
+    /// When supplied, the extra measurement participates in peak speed and optimal thread selection.
+    /// </param>
+    /// <param name="phaseProgress">Optional progress reporter receiving concise live phase updates for modal waiting UI.</param>
     /// <returns>
     /// A <see cref="DriveBenchmarkResult"/> describing the measured steps and optimal thread count,
     /// or <see langword="null"/> if no readable non-empty files were found on the drive.
@@ -480,7 +528,9 @@ public static partial class DriveBenchmark
         IReadOnlySet<string> excludedFolderNames,
         IReadOnlySet<string> excludedFileNames,
         IProgress<string>? progress,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int? requiredThreadCount = null,
+        IProgress<string>? phaseProgress = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(driveRoot);
         ArgumentNullException.ThrowIfNull(excludedFolderNames);
@@ -489,6 +539,7 @@ public static partial class DriveBenchmark
         int clampedMax = Math.Max(1, maxThreads);
 
         // 1. Discover a read-only sample pool of existing files without creating any temp files on disk.
+        phaseProgress?.Report("Sampling readable files...");
         List<(string Path, long Length)> sampleFiles = await Task.Run(
             () => DiscoverSampleFiles(driveRoot, preferredRoots, excludedFolderNames, excludedFileNames, cancellationToken),
             cancellationToken);
@@ -502,26 +553,26 @@ public static partial class DriveBenchmark
         List<FileSlice> slices = BuildWorkSlices(sampleFiles, sequence[^1]);
         progress?.Report($"Sampled {sampleFiles.Count} existing file(s) ({slices.Count} read slice(s)) for read-only benchmarking.");
 
-        // 2. Run increasing thread counts with rotated starting slices so later passes hit fresh disk regions.
         List<BenchmarkStepResult> steps = [];
         double peakSpeed = 0;
         bool usedCacheBypassAll = true;
         bool warnedFallback = false;
-        string stopReason = "tested up to maximum thread count";
+        string stopReason = "coarse-to-fine search completed";
         int sliceOffset = 0;
 
-        for (int i = 0; i < sequence.Count; i++)
+        async Task<string> RunAndRecordStepAsync(int threads, string phaseLabel, bool deferLog = false)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            int threads = sequence[i];
+            string threadLabel = FormatThreadLabel(threads);
+            phaseProgress?.Report(phaseLabel);
 
-            (BenchmarkStepResult stepResult, bool stepUsedCacheBypass) = await RunSingleStepAsync(
+            (BenchmarkStepResult stepResult, bool stepUsedCacheBypass, int slicesConsumed) = await RunSingleStepAsync(
                 slices,
                 threads,
                 sliceOffset,
                 cancellationToken);
 
-            sliceOffset = (sliceOffset + threads) % slices.Count;
+            sliceOffset = (sliceOffset + Math.Max(threads, slicesConsumed)) % slices.Count;
             steps.Add(stepResult);
 
             if (!stepUsedCacheBypass)
@@ -534,7 +585,6 @@ public static partial class DriveBenchmark
                 }
             }
 
-            string threadLabel = threads == 1 ? "1 thread" : $"{threads} threads";
             double mbPerSec = stepResult.BytesPerSecond / (1024.0 * 1024.0);
             string deltaNote = string.Empty;
 
@@ -549,18 +599,123 @@ public static partial class DriveBenchmark
                 peakSpeed = stepResult.BytesPerSecond;
             }
 
+            string logLine = $"Benchmark [{threadLabel}]: {mbPerSec:F1} MB/s{deltaNote}";
+            if (!deferLog)
+            {
+                progress?.Report(logLine);
+            }
+
+            return logLine;
+        }
+
+        // 2. Phase 1: Coarse power-of-2 bracket covering 1..maxThreads (with fast HDD bailout if 2 threads thrash).
+        bool stoppedEarlyForThrashing = false;
+        for (int i = 0; i < sequence.Count; i++)
+        {
+            int threads = sequence[i];
+            string logLine = await RunAndRecordStepAsync(threads, $"Testing {FormatThreadLabel(threads)}...", deferLog: true);
+
             if (ShouldStopEarly(steps, out string earlyReason))
             {
+                stoppedEarlyForThrashing = true;
                 stopReason = earlyReason;
-                progress?.Report($"Benchmark [{threadLabel}]: {mbPerSec:F1} MB/s{deltaNote} — {earlyReason}, stopping.");
+                progress?.Report($"{logLine} — {earlyReason}, stopping.");
                 break;
             }
 
-            progress?.Report($"Benchmark [{threadLabel}]: {mbPerSec:F1} MB/s{deltaNote}");
+            progress?.Report(logLine);
         }
 
-        // 3. Pick the lowest thread count that stays within 95% of peak measured throughput.
+        bool stoppedAtTwoThreads = stoppedEarlyForThrashing && steps.Count <= 2;
+
+        // 3. Phase 2: Divide-and-conquer bisection zoom around the winning coarse bracket point.
+        if (!stoppedAtTwoThreads && clampedMax > 2)
+        {
+            int center = SelectOptimalThreadCount(steps);
+            (BenchmarkStepResult? left, BenchmarkStepResult? right) = GetBracketNeighbors(steps, center);
+
+            if (left != null && center - left.Threads >= 2)
+            {
+                int midLeft = (left.Threads + center) / 2;
+                if (!steps.Any(s => s.Threads == midLeft))
+                {
+                    await RunAndRecordStepAsync(midLeft, $"Refining: testing {FormatThreadLabel(midLeft)}...");
+                }
+            }
+
+            if (right != null && right.Threads - center >= 2)
+            {
+                int midRight = (center + right.Threads) / 2;
+                if (!steps.Any(s => s.Threads == midRight))
+                {
+                    await RunAndRecordStepAsync(midRight, $"Refining: testing {FormatThreadLabel(midRight)}...");
+                }
+            }
+
+            // Perform at most one additional midpoint check when refinement shifted the winner or a wide neighbor is close.
+            int refinedCenter = SelectOptimalThreadCount(steps);
+            BenchmarkStepResult? refinedCenterStep = steps.FirstOrDefault(s => s.Threads == refinedCenter);
+            (BenchmarkStepResult? left2, BenchmarkStepResult? right2) = GetBracketNeighbors(steps, refinedCenter);
+
+            List<(BenchmarkStepResult Neighbor, int Gap)> eligibleSides = [];
+            if (left2 != null && refinedCenter - left2.Threads >= 4)
+            {
+                eligibleSides.Add((left2, refinedCenter - left2.Threads));
+            }
+            if (right2 != null && right2.Threads - refinedCenter >= 4)
+            {
+                eligibleSides.Add((right2, right2.Threads - refinedCenter));
+            }
+
+            if (eligibleSides.Count > 0)
+            {
+                (BenchmarkStepResult bestNeighbor, _) = eligibleSides
+                    .OrderByDescending(side => side.Neighbor.BytesPerSecond)
+                    .ThenByDescending(side => side.Gap)
+                    .First();
+
+                bool neighborIsClose = refinedCenterStep != null
+                    && refinedCenterStep.BytesPerSecond > 0
+                    && bestNeighbor.BytesPerSecond >= refinedCenterStep.BytesPerSecond * 0.90;
+
+                if (refinedCenter != center || neighborIsClose)
+                {
+                    int mid = (refinedCenter + bestNeighbor.Threads) / 2;
+                    if (!steps.Any(s => s.Threads == mid))
+                    {
+                        await RunAndRecordStepAsync(mid, $"Refining: testing {FormatThreadLabel(mid)}...");
+                    }
+                }
+            }
+
+            if (!stoppedEarlyForThrashing)
+            {
+                stopReason = "coarse-to-fine search completed";
+            }
+        }
+
+        // 4. Phase 3: Measure the user's explicitly requested thread count on the same sample pool if search skipped it.
+        int? extraTestedThreads = null;
+        string? extraTestedLabel = null;
+        if (requiredThreadCount.HasValue)
+        {
+            int targetThreads = Math.Clamp(requiredThreadCount.Value, 1, clampedMax);
+            if (!steps.Any(s => s.Threads == targetThreads))
+            {
+                string targetLabel = FormatThreadLabel(targetThreads);
+                await RunAndRecordStepAsync(targetThreads, $"Testing {targetLabel} (selected)...");
+                extraTestedThreads = targetThreads;
+                extraTestedLabel = targetLabel;
+            }
+        }
+
+        // 5. Phase 4: Pick the lowest thread count that stays within 95% of peak measured throughput across all tested steps.
         int recommendedThreads = SelectOptimalThreadCount(steps);
+        if (extraTestedThreads.HasValue && recommendedThreads == extraTestedThreads.Value && extraTestedLabel != null)
+        {
+            stopReason = $"selected {extraTestedLabel} outperformed search";
+        }
+
         return new DriveBenchmarkResult(
             recommendedThreads,
             peakSpeed,
@@ -649,16 +804,74 @@ public static partial class DriveBenchmark
             : new Dictionary<string, SavedDriveBenchmark>(StringComparer.OrdinalIgnoreCase);
     }
 
-    private static List<(string Path, long Length)> DiscoverSampleFiles(
+    /// <summary>
+    /// Verifies that a candidate file can be read right now and determines whether it supports
+    /// unbuffered (<c>FILE_FLAG_NO_BUFFERING</c>) access so locked or compressed files do not poison the pool.
+    /// </summary>
+    private static unsafe bool TryProbeSampleFile(string filePath, byte* probeBuffer, out bool supportsUnbuffered)
+    {
+        supportsUnbuffered = false;
+
+        using SafeFileHandle unbufferedHandle = CreateFileW(
+            filePath,
+            GenericRead,
+            FileShareRead | FileShareWrite | FileShareDelete,
+            IntPtr.Zero,
+            OpenExisting,
+            FileFlagNoBuffering | FileFlagSequentialScan,
+            IntPtr.Zero);
+
+        if (!unbufferedHandle.IsInvalid)
+        {
+            NativeOverlappedOffset overlapped = default;
+            bool ok = ReadFile(unbufferedHandle, probeBuffer, BufferSizeBytes, out uint bytesRead, &overlapped);
+            if (ok && bytesRead > 0)
+            {
+                supportsUnbuffered = true;
+                return true;
+            }
+
+            if (!ok && IsTransientFileAccessError(Marshal.GetLastPInvokeError()))
+            {
+                return false;
+            }
+        }
+        else if (IsTransientFileAccessError(Marshal.GetLastPInvokeError()))
+        {
+            return false;
+        }
+
+        // Only probe buffered reads when unbuffered access itself failed for a non-access reason.
+        try
+        {
+            using SafeFileHandle bufferedHandle = File.OpenHandle(
+                filePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                FileOptions.SequentialScan);
+
+            Span<byte> span = new(probeBuffer, BufferSizeBytes);
+            return RandomAccess.Read(bufferedHandle, span, 0) > 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static unsafe List<(string Path, long Length)> DiscoverSampleFiles(
         string driveRoot,
         IEnumerable<string>? preferredRoots,
         IReadOnlySet<string> excludedFolderNames,
         IReadOnlySet<string> excludedFileNames,
         CancellationToken cancellationToken)
     {
-        List<(string Path, long Length)> preferredSamples = [];
-        List<(string Path, long Length)> secondarySamples = [];
-        List<(string Path, long Length)> tinySamples = [];
+        List<(string Path, long Length)> largeUnbuffered = [];
+        List<(string Path, long Length)> mediumUnbuffered = [];
+        List<(string Path, long Length)> smallUnbuffered = [];
+        List<(string Path, long Length)> tinyUnbuffered = [];
+        List<(string Path, long Length)> bufferedFallback = [];
         HashSet<string> seenFiles = new(StringComparer.OrdinalIgnoreCase);
         HashSet<string> seenDirs = new(StringComparer.OrdinalIgnoreCase);
         Queue<string> queue = new();
@@ -679,171 +892,195 @@ public static partial class DriveBenchmark
             queue.Enqueue(driveRoot);
         }
 
-        long poolBytes = 0;
         int visitedDirs = 0;
         var sw = Stopwatch.StartNew();
+        byte* probeBuffer = (byte*)NativeMemory.AlignedAlloc(BufferSizeBytes, AlignmentBytes);
 
-        // Bounded BFS keeps discovery fast even on drives with millions of files.
-        while (queue.Count > 0 &&
-               visitedDirs < MaxVisitedDirectories &&
-               sw.ElapsedMilliseconds < MaxScanDurationMs &&
-               (preferredSamples.Count < MaxSampleFiles || poolBytes < MaxPoolBytes))
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            string currentDir = queue.Dequeue();
-            visitedDirs++;
-
-            try
+            // Bounded BFS keeps discovery fast even on drives with millions of files.
+            while (queue.Count > 0 &&
+                   visitedDirs < MaxVisitedDirectories &&
+                   sw.ElapsedMilliseconds < MaxScanDurationMs &&
+                   largeUnbuffered.Count < MaxSampleFiles)
             {
-                foreach (string file in Directory.EnumerateFiles(currentDir))
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    string fileName = Path.GetFileName(file);
-                    if (excludedFileNames.Contains(fileName) ||
-                        fileName.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase) ||
-                        !seenFiles.Add(file))
-                    {
-                        continue;
-                    }
+                cancellationToken.ThrowIfCancellationRequested();
+                string currentDir = queue.Dequeue();
+                visitedDirs++;
 
-                    FileInfo info;
-                    try
+                try
+                {
+                    foreach (string file in Directory.EnumerateFiles(currentDir))
                     {
-                        info = new FileInfo(file);
-                        if ((info.Attributes & FileAttributes.ReparsePoint) != 0 || info.Length <= 0)
+                        cancellationToken.ThrowIfCancellationRequested();
+                        string fileName = Path.GetFileName(file);
+                        if (excludedFileNames.Contains(fileName) ||
+                            fileName.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase) ||
+                            !seenFiles.Add(file))
                         {
                             continue;
                         }
-                    }
-                    catch
-                    {
-                        continue;
-                    }
 
-                    if (info.Length >= PreferredMinFileSizeBytes && preferredSamples.Count < MaxSampleFiles)
-                    {
-                        preferredSamples.Add((file, info.Length));
-                        poolBytes += Math.Min(info.Length, 64L * 1024 * 1024);
-                    }
-                    else if (info.Length >= SecondaryMinFileSizeBytes && secondarySamples.Count < MaxSampleFiles)
-                    {
-                        secondarySamples.Add((file, info.Length));
-                    }
-                    else if (tinySamples.Count < MaxSampleFiles)
-                    {
-                        tinySamples.Add((file, info.Length));
-                    }
-
-                    if (preferredSamples.Count >= MaxSampleFiles && poolBytes >= MaxPoolBytes)
-                    {
-                        break;
-                    }
-                }
-            }
-            catch
-            {
-                // Skip unreadable directories without aborting discovery.
-            }
-
-            try
-            {
-                foreach (string subDir in Directory.EnumerateDirectories(currentDir))
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    string dirName = Path.GetFileName(subDir);
-                    if (excludedFolderNames.Contains(dirName) || !seenDirs.Add(subDir))
-                    {
-                        continue;
-                    }
-
-                    try
-                    {
-                        if ((File.GetAttributes(subDir) & FileAttributes.ReparsePoint) != 0)
+                        FileInfo info;
+                        try
+                        {
+                            info = new FileInfo(file);
+                            if ((info.Attributes & ExcludedSampleAttributes) != 0 || info.Length <= 0)
+                            {
+                                continue;
+                            }
+                        }
+                        catch
                         {
                             continue;
                         }
-                    }
-                    catch
-                    {
-                        continue;
-                    }
 
-                    queue.Enqueue(subDir);
+                        if (!TryProbeSampleFile(file, probeBuffer, out bool supportsUnbuffered))
+                        {
+                            continue;
+                        }
+
+                        if (!supportsUnbuffered)
+                        {
+                            if (bufferedFallback.Count < MaxSampleFiles)
+                            {
+                                bufferedFallback.Add((file, info.Length));
+                            }
+                            continue;
+                        }
+
+                        if (info.Length >= LargeMinFileSizeBytes && largeUnbuffered.Count < MaxSampleFiles)
+                        {
+                            largeUnbuffered.Add((file, info.Length));
+                        }
+                        else if (info.Length >= PreferredMinFileSizeBytes && mediumUnbuffered.Count < MaxSampleFiles)
+                        {
+                            mediumUnbuffered.Add((file, info.Length));
+                        }
+                        else if (info.Length >= SecondaryMinFileSizeBytes && smallUnbuffered.Count < MaxSampleFiles)
+                        {
+                            smallUnbuffered.Add((file, info.Length));
+                        }
+                        else if (tinyUnbuffered.Count < MaxSampleFiles)
+                        {
+                            tinyUnbuffered.Add((file, info.Length));
+                        }
+
+                        if (largeUnbuffered.Count >= MaxSampleFiles)
+                        {
+                            break;
+                        }
+                    }
+                }
+                catch
+                {
+                    // Skip unreadable directories without aborting discovery.
+                }
+
+                try
+                {
+                    foreach (string subDir in Directory.EnumerateDirectories(currentDir))
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        string dirName = Path.GetFileName(subDir);
+                        if (excludedFolderNames.Contains(dirName) || !seenDirs.Add(subDir))
+                        {
+                            continue;
+                        }
+
+                        try
+                        {
+                            if ((File.GetAttributes(subDir) & FileAttributes.ReparsePoint) != 0)
+                            {
+                                continue;
+                            }
+                        }
+                        catch
+                        {
+                            continue;
+                        }
+
+                        queue.Enqueue(subDir);
+                    }
+                }
+                catch
+                {
+                    // Skip inaccessible directories without aborting discovery.
                 }
             }
-            catch
+        }
+        finally
+        {
+            NativeMemory.AlignedFree(probeBuffer);
+        }
+
+        // Assemble up to MaxSampleFiles verified unbuffered candidates in descending size-tier priority.
+        List<(string Path, long Length)> combined = [];
+        void AppendUpToCap(List<(string Path, long Length)> bucket)
+        {
+            foreach (var item in bucket)
             {
-                // Skip inaccessible directories without aborting discovery.
+                if (combined.Count >= MaxSampleFiles)
+                {
+                    return;
+                }
+                combined.Add(item);
             }
         }
 
-        if (preferredSamples.Count >= 4)
-        {
-            return preferredSamples;
-        }
+        AppendUpToCap(largeUnbuffered);
+        AppendUpToCap(mediumUnbuffered);
+        AppendUpToCap(smallUnbuffered);
+        AppendUpToCap(tinyUnbuffered);
 
-        // Top up with smaller files when a drive has few files >= 1 MB.
-        List<(string Path, long Length)> combined = [.. preferredSamples];
-        foreach (var item in secondarySamples)
-        {
-            if (combined.Count >= MaxSampleFiles)
-            {
-                break;
-            }
-            combined.Add(item);
-        }
-
-        if (combined.Count == 0)
-        {
-            combined.AddRange(tinySamples);
-        }
-
-        return combined;
+        // Only fall back to buffered candidates if the volume exposed zero unbuffered-readable files.
+        return combined.Count > 0 ? combined : bufferedFallback;
     }
 
     private static List<FileSlice> BuildWorkSlices(List<(string Path, long Length)> files, int targetSliceCount)
     {
-        List<FileSlice> slices = [];
+        int minDesiredSlices = Math.Max(32, targetSliceCount * 2);
+        int slicesPerFileCap = Math.Max(MaxSlicesPerFile, (int)Math.Ceiling((double)minDesiredSlices / Math.Max(1, files.Count)));
+
+        // 1. Split each sampled file into uniform 4096-aligned 8 MB chunks so every slice represents comparable work.
+        List<List<FileSlice>> perFileSlices = new(files.Count);
+        int maxChunks = 0;
         foreach (var (path, length) in files)
         {
-            slices.Add(new FileSlice(path, length, 0, length));
-        }
-
-        // If fewer distinct files exist than worker threads, split the largest files into 4096-aligned offsets
-        // so concurrent threads read separate regions rather than fighting over offset 0.
-        if (slices.Count < targetSliceCount)
-        {
-            var largestFiles = files
-                .Where(f => f.Length >= BufferSizeBytes * 4L)
-                .OrderByDescending(f => f.Length)
-                .ToList();
-
-            if (largestFiles.Count > 0)
+            List<FileSlice> chunks = [];
+            for (long start = 0; start < length && chunks.Count < slicesPerFileCap; start += SliceChunkBytes)
             {
-                List<FileSlice> splitSlices = [];
-                int chunksPerFile = Math.Max(2, (int)Math.Ceiling((double)targetSliceCount / largestFiles.Count));
-                foreach (var (path, length) in largestFiles)
-                {
-                    long rawChunk = length / chunksPerFile;
-                    long alignedChunk = Math.Max(BufferSizeBytes, rawChunk / AlignmentBytes * AlignmentBytes);
-                    for (long start = 0; start < length && splitSlices.Count < targetSliceCount * 2; start += alignedChunk)
-                    {
-                        long end = Math.Min(length, start + alignedChunk);
-                        splitSlices.Add(new FileSlice(path, length, start, end));
-                    }
-                }
+                long end = Math.Min(length, start + SliceChunkBytes);
+                chunks.Add(new FileSlice(path, length, start, end));
+            }
 
-                if (splitSlices.Count > slices.Count)
+            if (chunks.Count > 0)
+            {
+                perFileSlices.Add(chunks);
+                if (chunks.Count > maxChunks)
                 {
-                    return splitSlices;
+                    maxChunks = chunks.Count;
                 }
             }
         }
 
-        return slices;
+        // 2. Interleave chunks round-robin across distinct files so adjacent ring entries spread I/O across files.
+        List<FileSlice> interleaved = [];
+        for (int chunkIndex = 0; chunkIndex < maxChunks; chunkIndex++)
+        {
+            foreach (List<FileSlice> chunks in perFileSlices)
+            {
+                if (chunkIndex < chunks.Count)
+                {
+                    interleaved.Add(chunks[chunkIndex]);
+                }
+            }
+        }
+
+        return interleaved;
     }
 
-    private static async Task<(BenchmarkStepResult Result, bool UsedCacheBypass)> RunSingleStepAsync(
+    private static async Task<(BenchmarkStepResult Result, bool UsedCacheBypass, int SlicesConsumed)> RunSingleStepAsync(
         List<FileSlice> slices,
         int threads,
         int startSliceOffset,
@@ -851,15 +1088,15 @@ public static partial class DriveBenchmark
     {
         long totalBytes = 0;
         int unbufferedFailures = 0;
+        int sharedSliceCursor = 0;
         var stopwatch = Stopwatch.StartNew();
 
         Task[] workers = new Task[threads];
         for (int workerIndex = 0; workerIndex < threads; workerIndex++)
         {
-            int initialIndex = (startSliceOffset + workerIndex) % slices.Count;
             workers[workerIndex] = Task.Run(() =>
             {
-                if (!RunWorkerLoop(slices, threads, initialIndex, stopwatch, ref totalBytes, cancellationToken))
+                if (!RunWorkerLoop(slices, startSliceOffset, ref sharedSliceCursor, stopwatch, ref totalBytes, cancellationToken))
                 {
                     Interlocked.Increment(ref unbufferedFailures);
                 }
@@ -872,13 +1109,13 @@ public static partial class DriveBenchmark
         double elapsedSeconds = Math.Max(0.001, stopwatch.Elapsed.TotalSeconds);
         double bytesPerSecond = totalBytes / elapsedSeconds;
         var result = new BenchmarkStepResult(threads, bytesPerSecond, totalBytes, stopwatch.Elapsed);
-        return (result, unbufferedFailures == 0);
+        return (result, unbufferedFailures == 0, Volatile.Read(ref sharedSliceCursor));
     }
 
     private static unsafe bool RunWorkerLoop(
         List<FileSlice> slices,
-        int threads,
-        int initialIndex,
+        int startSliceOffset,
+        ref int sharedSliceCursor,
         Stopwatch stopwatch,
         ref long totalBytes,
         CancellationToken cancellationToken)
@@ -892,19 +1129,15 @@ public static partial class DriveBenchmark
             Span<byte> alignedSpan = new(rawBuffer, BufferSizeBytes);
             using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
 
-            int sliceCursor = initialIndex;
             while (!cancellationToken.IsCancellationRequested &&
                    stopwatch.ElapsedMilliseconds < MaxStepDurationMs &&
                    (stopwatch.ElapsedMilliseconds < MinStepDurationMs || Interlocked.Read(ref totalBytes) < MinBytesForShortStep))
             {
-                FileSlice slice = slices[sliceCursor];
-                sliceCursor = (sliceCursor + threads) % slices.Count;
-                if (slices.Count > 1 && sliceCursor == initialIndex)
-                {
-                    sliceCursor = (sliceCursor + 1) % slices.Count;
-                }
+                // Claim the next uniform slice atomically so no thread count gets trapped in a fixed-stride subset.
+                int sliceIndex = (startSliceOffset + Interlocked.Increment(ref sharedSliceCursor) - 1) % slices.Count;
+                FileSlice slice = slices[sliceIndex];
 
-                if (!ReadAndHashSlice(slice, alignedSpan, hasher, stopwatch, ref totalBytes, cancellationToken))
+                if (!ReadAndHashSlice(slice, rawBuffer, alignedSpan, hasher, stopwatch, ref totalBytes, cancellationToken))
                 {
                     allUnbuffered = false;
                 }
@@ -918,16 +1151,16 @@ public static partial class DriveBenchmark
         return allUnbuffered;
     }
 
-    private static bool ReadAndHashSlice(
+    private static unsafe bool ReadAndHashSlice(
         FileSlice slice,
+        byte* rawBuffer,
         Span<byte> alignedSpan,
         IncrementalHash hasher,
         Stopwatch stopwatch,
         ref long totalBytes,
         CancellationToken cancellationToken)
     {
-        bool usedUnbuffered = true;
-        SafeFileHandle? handle = CreateFileW(
+        using SafeFileHandle handle = CreateFileW(
             slice.FilePath,
             GenericRead,
             FileShareRead | FileShareWrite | FileShareDelete,
@@ -938,65 +1171,52 @@ public static partial class DriveBenchmark
 
         if (handle.IsInvalid)
         {
-            handle.Dispose();
-            usedUnbuffered = false;
-            try
+            if (IsTransientFileAccessError(Marshal.GetLastPInvokeError()))
             {
-                handle = File.OpenHandle(
-                    slice.FilePath,
-                    FileMode.Open,
-                    FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete,
-                    FileOptions.SequentialScan);
+                // Skip transiently locked/deleted files without misreporting FILE_FLAG_NO_BUFFERING as unsupported.
+                return true;
             }
-            catch
-            {
-                return false;
-            }
+
+            return ReadAndHashSliceBufferedFallback(slice, slice.StartOffset, alignedSpan, hasher, stopwatch, ref totalBytes, cancellationToken);
         }
 
-        using (handle)
+        long pos = slice.StartOffset;
+        while (pos < slice.EndOffset &&
+               !cancellationToken.IsCancellationRequested &&
+               stopwatch.ElapsedMilliseconds < MaxStepDurationMs &&
+               (stopwatch.ElapsedMilliseconds < MinStepDurationMs || Interlocked.Read(ref totalBytes) < MinBytesForShortStep))
         {
-            long pos = slice.StartOffset;
-            while (pos < slice.EndOffset &&
-                   !cancellationToken.IsCancellationRequested &&
-                   stopwatch.ElapsedMilliseconds < MaxStepDurationMs &&
-                   (stopwatch.ElapsedMilliseconds < MinStepDurationMs || Interlocked.Read(ref totalBytes) < MinBytesForShortStep))
+            NativeOverlappedOffset overlapped = new()
             {
-                int bytesRead;
-                try
-                {
-                    // Always pass the full 64 KB aligned buffer so unbuffered reads satisfy sector-multiple requirements.
-                    bytesRead = RandomAccess.Read(handle, alignedSpan, pos);
-                }
-                catch (IOException)
-                {
-                    // Retry once with standard buffered sequential access if an exotic filesystem rejects unbuffered reads.
-                    if (!usedUnbuffered)
-                    {
-                        break;
-                    }
+                Offset = (uint)(pos & 0xFFFFFFFF),
+                OffsetHigh = (uint)(pos >> 32)
+            };
 
-                    return ReadAndHashSliceBufferedFallback(slice, pos, alignedSpan, hasher, stopwatch, ref totalBytes, cancellationToken);
-                }
-                catch
+            // Read directly via Win32 ReadFile with an explicit 4096-aligned offset and 64 KB buffer.
+            bool ok = ReadFile(handle, rawBuffer, BufferSizeBytes, out uint bytesRead, &overlapped);
+            if (!ok)
+            {
+                int err = Marshal.GetLastPInvokeError();
+                if (err == ErrorHandleEof || IsTransientFileAccessError(err))
                 {
                     break;
                 }
 
-                if (bytesRead <= 0)
-                {
-                    break;
-                }
-
-                int bytesToCount = (int)Math.Min(bytesRead, slice.EndOffset - pos);
-                hasher.AppendData(alignedSpan[..bytesToCount]);
-                Interlocked.Add(ref totalBytes, bytesToCount);
-                pos += bytesRead;
+                return ReadAndHashSliceBufferedFallback(slice, pos, alignedSpan, hasher, stopwatch, ref totalBytes, cancellationToken);
             }
+
+            if (bytesRead == 0)
+            {
+                break;
+            }
+
+            int bytesToCount = (int)Math.Min(bytesRead, slice.EndOffset - pos);
+            hasher.AppendData(alignedSpan[..bytesToCount]);
+            Interlocked.Add(ref totalBytes, bytesToCount);
+            pos += bytesRead;
         }
 
-        return usedUnbuffered;
+        return true;
     }
 
     private static bool ReadAndHashSliceBufferedFallback(

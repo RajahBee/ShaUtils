@@ -1525,17 +1525,155 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Applies a manually selected thread count from <see cref="ThreadCountMenuItem"/>.
+    /// Captures the result and metadata produced by <see cref="RunDriveBenchmarkWithDialog"/>.
+    /// </summary>
+    /// <param name="Result">Completed benchmark result, or <see langword="null"/> when skipped, canceled, or failed.</param>
+    /// <param name="StorageInfo">Detected storage metadata for the benchmarked drive.</param>
+    /// <param name="WasCanceled"><see langword="true"/> when the user canceled the benchmark dialog.</param>
+    /// <param name="Error">Unexpected exception raised during benchmarking, if any.</param>
+    private sealed record DriveBenchmarkRunOutcome(
+        DriveBenchmarkResult? Result,
+        DriveStorageInfo StorageInfo,
+        bool WasCanceled,
+        Exception? Error);
+
+    /// <summary>
+    /// Handles manual selection of a thread count from <see cref="ThreadCountMenuItem"/>: runs a full
+    /// read-only benchmark (including the requested count) inside <see cref="BenchmarkProgressDialog"/>,
+    /// refreshes the saved optimum, and prompts the user when the chosen count is at least 3% slower.
     /// </summary>
     /// <param name="sender">The clicked numeric thread menu item carrying an <see cref="int"/> tag.</param>
     /// <param name="e">Routed click event arguments.</param>
     private void ThreadCountOption_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is MenuItem { Tag: int count })
+        if (_activeOperation != ActiveOperationKind.None || sender is not MenuItem { Tag: int requestedCount })
         {
-            SetSelectedThreadCount(count);
-            string unit = count == 1 ? "thread" : "threads";
-            LogMessage($"Thread count manually set to {count} {unit}.");
+            return;
+        }
+
+        if (requestedCount == _selectedThreadCount)
+        {
+            return;
+        }
+
+        string chosenUnit = requestedCount == 1 ? "thread" : "threads";
+        if (_selectedDriveItem is not { Drive.IsReady: true } selected)
+        {
+            SetSelectedThreadCount(requestedCount);
+            LogMessage($"Thread count manually set to {requestedCount} {chosenUnit}.");
+            return;
+        }
+
+        int previousThreadCount = GetSelectedThreadCountClamped();
+        string previousUnit = previousThreadCount == 1 ? "thread" : "threads";
+        string driveLabel = selected.Drive.Name.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        // 1. Run a fresh full benchmark so stale saved optima cannot mislead the comparison.
+        DriveBenchmarkRunOutcome outcome = RunDriveBenchmarkWithDialog(selected.Drive, requiredThreadCount: requestedCount);
+        if (outcome.WasCanceled)
+        {
+            SetSelectedThreadCount(previousThreadCount);
+            LogMessage($"Thread count change canceled. Kept {previousThreadCount} {previousUnit}.");
+            return;
+        }
+
+        if (outcome.Error != null)
+        {
+            SetSelectedThreadCount(previousThreadCount);
+            LogMessage($"Error benchmarking {driveLabel}: {outcome.Error.Message}. Kept {previousThreadCount} {previousUnit}.");
+            return;
+        }
+
+        if (outcome.Result == null)
+        {
+            SetSelectedThreadCount(requestedCount);
+            LogMessage($"Benchmark skipped for {driveLabel}: no readable non-empty files were found. Applying {requestedCount} {chosenUnit}.");
+            return;
+        }
+
+        // 2. Persist and log the refreshed benchmark result before evaluating the requested count.
+        DriveBenchmarkResult result = outcome.Result;
+        DriveBenchmark.SaveBenchmarkResult(selected.Drive.Name, outcome.StorageInfo, result);
+
+        double peakMbPerSec = result.PeakBytesPerSecond / (1024.0 * 1024.0);
+        string cacheNote = result.UsedCacheBypass ? "uncached" : "buffered fallback";
+        int optimumThreads = result.RecommendedThreads;
+        string optimumUnit = optimumThreads == 1 ? "thread" : "threads";
+        LogMessage(
+            $"Benchmark complete for {driveLabel}: Optimal = {optimumThreads} {optimumUnit} ({peakMbPerSec:F1} MB/s peak, {cacheNote}, {result.StopReason}). Saved for this volume.",
+            "LogSuccessBrush",
+            bold: true);
+
+        BenchmarkStepResult? optimumStep = result.Steps.FirstOrDefault(s => s.Threads == optimumThreads);
+        BenchmarkStepResult? chosenStep = result.Steps.FirstOrDefault(s => s.Threads == requestedCount);
+
+        if (requestedCount == optimumThreads)
+        {
+            SetSelectedThreadCount(requestedCount);
+            double optSpeed = optimumStep != null ? optimumStep.BytesPerSecond / (1024.0 * 1024.0) : peakMbPerSec;
+            LogMessage($"Thread count set to {requestedCount} {chosenUnit} (matches measured optimum at {optSpeed:N1} MB/s).");
+            return;
+        }
+
+        if (optimumStep == null || chosenStep == null || optimumStep.BytesPerSecond <= 0)
+        {
+            SetSelectedThreadCount(requestedCount);
+            LogMessage($"Thread count manually set to {requestedCount} {chosenUnit}.");
+            return;
+        }
+
+        // 3. Warn only when the chosen count is at least 3% slower than optimum to avoid normal run-to-run jitter.
+        double chosenMbPerSec = chosenStep.BytesPerSecond / (1024.0 * 1024.0);
+        double optimumMbPerSec = optimumStep.BytesPerSecond / (1024.0 * 1024.0);
+        double percentSlower = (optimumStep.BytesPerSecond - chosenStep.BytesPerSecond) / optimumStep.BytesPerSecond * 100.0;
+
+        if (percentSlower < 3.0)
+        {
+            SetSelectedThreadCount(requestedCount);
+            double signedDeltaPct = (chosenStep.BytesPerSecond - optimumStep.BytesPerSecond) / optimumStep.BytesPerSecond * 100.0;
+            LogMessage($"Thread count set to {requestedCount} {chosenUnit} ({chosenMbPerSec:N1} MB/s vs. optimum {optimumThreads} {optimumUnit} at {optimumMbPerSec:N1} MB/s, {signedDeltaPct:+0.0;-0.0;0.0}%).");
+            return;
+        }
+
+        string chosenTitleUnit = requestedCount == 1 ? "Thread" : "Threads";
+        string optimumTitleUnit = optimumThreads == 1 ? "Thread" : "Threads";
+        string message =
+            $"You chose {requestedCount} {chosenUnit} ({chosenMbPerSec:N1} MB/s), which benchmarking shows is {percentSlower:F1}% slower than the optimum of {optimumThreads} {optimumUnit} ({optimumMbPerSec:N1} MB/s).\n\n" +
+            $"Are you sure you want to use {requestedCount} {chosenUnit}?";
+
+        // Collapse Cancel when reverting to the previous count would be identical to switching to the optimum.
+        IReadOnlyList<ThemedDialogButton> buttons = previousThreadCount == optimumThreads
+            ? [
+                new ThemedDialogButton($"Yes, Use {requestedCount} {chosenTitleUnit}", MessageBoxResult.Yes),
+                new ThemedDialogButton($"Use Optimum ({optimumThreads} {optimumTitleUnit})", MessageBoxResult.No, IsDefault: true, IsCancel: true)
+              ]
+            : [
+                new ThemedDialogButton($"Yes, Use {requestedCount} {chosenTitleUnit}", MessageBoxResult.Yes),
+                new ThemedDialogButton($"Use Optimum ({optimumThreads} {optimumTitleUnit})", MessageBoxResult.No, IsDefault: true),
+                new ThemedDialogButton("Cancel", MessageBoxResult.Cancel, IsCancel: true)
+              ];
+
+        MessageBoxResult choice = ThemedMessageBox.ShowCustom(
+            this,
+            message,
+            "Confirm Thread Count",
+            buttons,
+            MessageBoxImage.Warning);
+
+        if (choice == MessageBoxResult.Yes)
+        {
+            SetSelectedThreadCount(requestedCount);
+            LogMessage($"Thread count manually set to {requestedCount} {chosenUnit} ({chosenMbPerSec:N1} MB/s, {percentSlower:F1}% slower than optimum {optimumThreads} {optimumUnit} at {optimumMbPerSec:N1} MB/s).");
+        }
+        else if (choice == MessageBoxResult.No)
+        {
+            SetSelectedThreadCount(optimumThreads);
+            LogMessage($"Thread count set to optimum: {optimumThreads} {optimumUnit} ({optimumMbPerSec:N1} MB/s).");
+        }
+        else
+        {
+            SetSelectedThreadCount(previousThreadCount);
+            LogMessage($"Thread count change canceled. Restored previous thread count ({previousThreadCount} {previousUnit}).");
         }
     }
 
@@ -1577,70 +1715,49 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Runs a read-only, cache-bypassing multi-file SHA-256 thread-scaling benchmark for the selected drive,
-    /// streaming per-step speeds to the status log and saving the optimal thread count for future sessions.
+    /// Runs a read-only drive benchmark inside the modal <see cref="BenchmarkProgressDialog"/> while keeping
+    /// the main window's benchmark UI state, logging, and cancellation lifecycle synchronized.
     /// </summary>
-    private async void BenchmarkButton_Click(object sender, RoutedEventArgs e)
+    /// <param name="selectedDrive">Ready drive to benchmark.</param>
+    /// <param name="requiredThreadCount">Optional thread count guaranteed to be measured even if skipped by the sweep.</param>
+    /// <returns>The structured outcome of the benchmark run.</returns>
+    private DriveBenchmarkRunOutcome RunDriveBenchmarkWithDialog(DriveInfo selectedDrive, int? requiredThreadCount = null)
     {
-        if (_selectedDriveItem is not { Drive.IsReady: true } selected)
-        {
-            LogMessage("Please select a ready drive before running the benchmark.");
-            return;
-        }
-
-        DriveInfo selectedDrive = selected.Drive;
         int systemMax = GetSystemMaxThreads();
-        int previousThreadCount = GetSelectedThreadCountClamped();
         DriveStorageInfo storageInfo = DriveBenchmark.DetectDriveStorage(selectedDrive, systemMax);
         List<string> preferredRoots = CollectCheckedLoadedDirectories(selectedDrive.Name);
+        string driveLabel = selectedDrive.Name.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
 
         _activeOperation = ActiveOperationKind.Benchmark;
         _cancellationTokenSource = new CancellationTokenSource();
-        CancellationToken token = _cancellationTokenSource.Token;
         SetUiForBenchmarkState(true);
 
-        string driveLabel = selectedDrive.Name.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         var stopwatch = Stopwatch.StartNew();
-        IProgress<string> progress = new Progress<string>(msg => LogMessage(msg));
+        IProgress<string> logProgress = new Progress<string>(msg => LogMessage(msg));
 
         try
         {
             LogMessageBold($"Starting read-only benchmark on {driveLabel} [{storageInfo.Description}] (max {systemMax} threads)...");
-            DriveBenchmarkResult? result = await DriveBenchmark.RunBenchmarkAsync(
-                selectedDrive.Name,
-                systemMax,
-                preferredRoots,
-                BenchmarkExcludedFolderNames,
-                BenchmarkExcludedFileNames,
-                progress,
-                token);
-
-            if (result == null)
+            var dialog = new BenchmarkProgressDialog(
+                driveLabel,
+                storageInfo.Description,
+                _cancellationTokenSource,
+                (phaseProgress, token) => DriveBenchmark.RunBenchmarkAsync(
+                    selectedDrive.Name,
+                    systemMax,
+                    preferredRoots,
+                    BenchmarkExcludedFolderNames,
+                    BenchmarkExcludedFileNames,
+                    logProgress,
+                    token,
+                    requiredThreadCount,
+                    phaseProgress))
             {
-                LogMessage($"Benchmark skipped for {driveLabel}: no readable non-empty files were found on the drive.");
-                return;
-            }
+                Owner = this
+            };
 
-            DriveBenchmark.SaveBenchmarkResult(selectedDrive.Name, storageInfo, result);
-            SetSelectedThreadCount(result.RecommendedThreads);
-
-            double peakMbPerSec = result.PeakBytesPerSecond / (1024.0 * 1024.0);
-            string cacheNote = result.UsedCacheBypass ? "uncached" : "buffered fallback";
-            string threadWord = result.RecommendedThreads == 1 ? "thread" : "threads";
-            LogMessage(
-                $"Benchmark complete for {driveLabel}: Optimal = {result.RecommendedThreads} {threadWord} ({peakMbPerSec:F1} MB/s peak, {cacheNote}, {result.StopReason}). Saved for this volume.",
-                "LogSuccessBrush",
-                bold: true);
-        }
-        catch (OperationCanceledException)
-        {
-            SetSelectedThreadCount(previousThreadCount);
-            LogMessage($"Benchmark canceled by the user. Restored previous thread count ({previousThreadCount}).");
-        }
-        catch (Exception ex)
-        {
-            SetSelectedThreadCount(previousThreadCount);
-            LogMessage($"Error during benchmark on {driveLabel}: {ex.Message}");
+            dialog.ShowDialog();
+            return new DriveBenchmarkRunOutcome(dialog.Result, storageInfo, dialog.WasCanceled, dialog.Error);
         }
         finally
         {
@@ -1651,6 +1768,56 @@ public partial class MainWindow : Window
             _cancellationTokenSource?.Dispose();
             _cancellationTokenSource = null;
         }
+    }
+
+    /// <summary>
+    /// Runs a read-only, cache-bypassing multi-file SHA-256 thread-scaling benchmark for the selected drive,
+    /// displaying <see cref="BenchmarkProgressDialog"/> while streaming per-step speeds to the status log
+    /// and saving the optimal thread count for future sessions.
+    /// </summary>
+    private void BenchmarkButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_selectedDriveItem is not { Drive.IsReady: true } selected)
+        {
+            LogMessage("Please select a ready drive before running the benchmark.");
+            return;
+        }
+
+        int previousThreadCount = GetSelectedThreadCountClamped();
+        string driveLabel = selected.Drive.Name.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        DriveBenchmarkRunOutcome outcome = RunDriveBenchmarkWithDialog(selected.Drive);
+
+        if (outcome.WasCanceled)
+        {
+            SetSelectedThreadCount(previousThreadCount);
+            LogMessage($"Benchmark canceled by the user. Restored previous thread count ({previousThreadCount}).");
+            return;
+        }
+
+        if (outcome.Error != null)
+        {
+            SetSelectedThreadCount(previousThreadCount);
+            LogMessage($"Error during benchmark on {driveLabel}: {outcome.Error.Message}");
+            return;
+        }
+
+        if (outcome.Result == null)
+        {
+            LogMessage($"Benchmark skipped for {driveLabel}: no readable non-empty files were found on the drive.");
+            return;
+        }
+
+        DriveBenchmarkResult result = outcome.Result;
+        DriveBenchmark.SaveBenchmarkResult(selected.Drive.Name, outcome.StorageInfo, result);
+        SetSelectedThreadCount(result.RecommendedThreads);
+
+        double peakMbPerSec = result.PeakBytesPerSecond / (1024.0 * 1024.0);
+        string cacheNote = result.UsedCacheBypass ? "uncached" : "buffered fallback";
+        string threadWord = result.RecommendedThreads == 1 ? "thread" : "threads";
+        LogMessage(
+            $"Benchmark complete for {driveLabel}: Optimal = {result.RecommendedThreads} {threadWord} ({peakMbPerSec:F1} MB/s peak, {cacheNote}, {result.StopReason}). Saved for this volume.",
+            "LogSuccessBrush",
+            bold: true);
     }
 
     /// <summary>
@@ -1726,11 +1893,7 @@ public partial class MainWindow : Window
         HideNewShaFilesMenuItem.IsEnabled = enableControls;
         ExistingShaFilesMenuItem.IsEnabled = enableControls;
 
-        CancelOperationMenuItem.IsEnabled = isRunning;
-        if (!isRunning)
-        {
-            CancelOperationMenuItem.Header = "Cancel _Operation";
-        }
+        UpdateCancelControls("Cancel _Operation", isRunning);
 
         Application.Current.Dispatcher.Invoke(() => { }, DispatcherPriority.Render);
     }
@@ -1789,7 +1952,7 @@ public partial class MainWindow : Window
             CountEntriesMenuItem.IsEnabled = false;
             HideNewShaFilesMenuItem.IsEnabled = false;
             ExistingShaFilesMenuItem.IsEnabled = false;
-            CancelOperationMenuItem.IsEnabled = true;
+            UpdateCancelControls("Cancel _Operation", true);
         }
         else
         {
@@ -1808,8 +1971,7 @@ public partial class MainWindow : Window
             CountEntriesMenuItem.IsEnabled = true;
             HideNewShaFilesMenuItem.IsEnabled = true;
             ExistingShaFilesMenuItem.IsEnabled = true;
-            CancelOperationMenuItem.IsEnabled = false;
-            CancelOperationMenuItem.Header = "Cancel _Operation";
+            UpdateCancelControls("Cancel _Operation", false);
         }
         Application.Current.Dispatcher.Invoke(() => { }, DispatcherPriority.Render);
     }
@@ -1931,6 +2093,7 @@ public partial class MainWindow : Window
                     break;
             }
         });
+        int workerThreads = GetSelectedThreadCountClamped();
         try
         {
             stopwatch.Start();
@@ -2061,7 +2224,6 @@ public partial class MainWindow : Window
             // 3. Transition into active multi-threaded hashing.
             _activeCreateTracker = new CreateRunTracker(filesToHash.Select(f => f.FullPath), makeHidden);
 
-            int workerThreads = GetSelectedThreadCountClamped();
             _isPreHashingPhase = false;
             InitializeWorkerSlots(workerThreads);
 
@@ -2230,7 +2392,7 @@ public partial class MainWindow : Window
             stopwatch.Stop();
             if (totalBytesHashed > 0)
             {
-                LogMessageBold(FormatThroughputSummary(totalBytesHashed, hashingStopwatch.Elapsed));
+                LogMessageBold(FormatThroughputSummary(totalBytesHashed, hashingStopwatch.Elapsed, workerThreads));
             }
             LogMessage($"Total elapsed time: {FormatElapsed(stopwatch.Elapsed)}");
             bool shouldRefreshShaCount = _activeCreateTracker != null || !baselineShaCount.HasValue;
@@ -2323,6 +2485,7 @@ public partial class MainWindow : Window
         var readErrorDetails = new ConcurrentBag<string>();
         var withoutShaEntryDetails = new ConcurrentBag<string>();
         var missingOnDiskDetails = new ConcurrentBag<string>();
+        int workerThreads = GetSelectedThreadCountClamped();
         try
         {
             stopwatch.Start();
@@ -2400,7 +2563,6 @@ public partial class MainWindow : Window
 
             if (checkedFiles.Count > 0)
             {
-                int workerThreads = GetSelectedThreadCountClamped();
                 _isPreHashingPhase = false;
                 InitializeWorkerSlots(workerThreads);
 
@@ -2594,7 +2756,7 @@ public partial class MainWindow : Window
 
             if (totalBytesHashed > 0)
             {
-                LogMessageBold(FormatThroughputSummary(totalBytesHashed, hashingStopwatch.Elapsed));
+                LogMessageBold(FormatThroughputSummary(totalBytesHashed, hashingStopwatch.Elapsed, workerThreads));
                 throughputLogged = true;
             }
 
@@ -2655,6 +2817,7 @@ public partial class MainWindow : Window
                 totalBytesHashed,
                 hashingStopwatch.Elapsed,
                 stopwatch.Elapsed,
+                workerThreads,
                 savedLogFilePath,
                 _lastSavedLogDirectory)
             {
@@ -2689,7 +2852,7 @@ public partial class MainWindow : Window
             stopwatch.Stop();
             if (!throughputLogged && totalBytesHashed > 0)
             {
-                LogMessageBold(FormatThroughputSummary(totalBytesHashed, hashingStopwatch.Elapsed));
+                LogMessageBold(FormatThroughputSummary(totalBytesHashed, hashingStopwatch.Elapsed, workerThreads));
             }
             LogMessage($"Total elapsed time: {FormatElapsed(stopwatch.Elapsed)}");
             SetUiForOperationState(false);
@@ -3595,7 +3758,7 @@ public partial class MainWindow : Window
                             progress.Report(new ProgressReport
                             {
                                 Type = ProgressReport.ReportType.StatusMessage,
-                                Message = FormatThroughputSummary(totalBytesHashed, hashingStopwatch.Elapsed),
+                                Message = FormatThroughputSummary(totalBytesHashed, hashingStopwatch.Elapsed, workerThreads),
                                 IsBold = true
                             });
                             throughputLogged = true;
@@ -3943,7 +4106,7 @@ public partial class MainWindow : Window
                             progress.Report(new ProgressReport
                             {
                                 Type = ProgressReport.ReportType.StatusMessage,
-                                Message = FormatThroughputSummary(totalBytesHashed, hashingStopwatch.Elapsed),
+                                Message = FormatThroughputSummary(totalBytesHashed, hashingStopwatch.Elapsed, workerThreads),
                                 IsBold = true
                             });
                             throughputLogged = true;
@@ -4036,7 +4199,7 @@ public partial class MainWindow : Window
                 stopwatch.Stop();
                 if (!throughputLogged && totalBytesHashed > 0)
                 {
-                    LogMessageBold(FormatThroughputSummary(totalBytesHashed, hashingStopwatch.Elapsed));
+                    LogMessageBold(FormatThroughputSummary(totalBytesHashed, hashingStopwatch.Elapsed, workerThreads));
                 }
                 LogMessage($"Total elapsed time: {FormatElapsed(stopwatch.Elapsed)}");
                 SetUiForOperationState(false);
@@ -4143,9 +4306,23 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Handles clicking the Cancel button: cancels fast read-only/file-attribute actions immediately,
-    /// aborts active files immediately if already gracefully stopping, or pauses new files and opens
-    /// <see cref="CancelOperationDialog"/> for hashing operations.
+    /// Updates both the Actions menu Cancel item and the inline progress-view Cancel button so their
+    /// label and enabled state remain synchronized across every operation phase.
+    /// </summary>
+    /// <param name="menuHeader">Header text for <see cref="CancelOperationMenuItem"/>, optionally containing a mnemonic underscore stripped for the inline button.</param>
+    /// <param name="isEnabled"><see langword="true"/> to enable both cancel controls; <see langword="false"/> to disable them.</param>
+    private void UpdateCancelControls(string menuHeader, bool isEnabled)
+    {
+        CancelOperationMenuItem.Header = menuHeader;
+        CancelOperationMenuItem.IsEnabled = isEnabled;
+        CancelOperationButton.Content = menuHeader.Replace("_", string.Empty, StringComparison.Ordinal);
+        CancelOperationButton.IsEnabled = isEnabled;
+    }
+
+    /// <summary>
+    /// Handles triggering the inline Cancel button or the Actions menu Cancel item: cancels fast
+    /// read-only/file-attribute actions immediately, aborts active files immediately if already
+    /// gracefully stopping, or pauses new files and opens <see cref="CancelOperationDialog"/> for hashing operations.
     /// </summary>
     private void CancelOperationButton_Click(object sender, RoutedEventArgs e)
     {
@@ -4154,8 +4331,7 @@ public partial class MainWindow : Window
             || _isPreHashingPhase)
         {
             _cancellationTokenSource?.Cancel();
-            CancelOperationMenuItem.Header = "Canceling...";
-            CancelOperationMenuItem.IsEnabled = false;
+            UpdateCancelControls("Canceling...", false);
             LogMessage(_activeOperation == ActiveOperationKind.Benchmark
                 ? "Benchmark cancellation requested..."
                 : "Operation cancellation requested...");
@@ -4167,8 +4343,7 @@ public partial class MainWindow : Window
         {
             _cancellationState = CancellationState.ForcedCancelRequested;
             _forceCancellationTokenSource?.Cancel();
-            CancelOperationMenuItem.Header = "Aborting...";
-            CancelOperationMenuItem.IsEnabled = false;
+            UpdateCancelControls("Aborting...", false);
             LogMessage(_saveProgressOnCancel
                 ? "Aborting active file(s) immediately (completed hashes will still be saved)..."
                 : "Aborting active file(s) immediately (progress from this run will be discarded)...");
@@ -4238,8 +4413,7 @@ public partial class MainWindow : Window
             _cancellationTokenSource?.Cancel();
             _forceCancellationTokenSource?.Cancel();
             _pauseGate?.Set();
-            CancelOperationMenuItem.Header = "Aborting...";
-            CancelOperationMenuItem.IsEnabled = false;
+            UpdateCancelControls("Aborting...", false);
             LogMessage(_saveProgressOnCancel
                 ? "Aborting active file(s) immediately (completed hashes will be saved)..."
                 : "Aborting active file(s) immediately (discarding progress from this run)...");
@@ -4249,7 +4423,7 @@ public partial class MainWindow : Window
             _cancellationState = CancellationState.GracefulCancelRequested;
             _cancellationTokenSource?.Cancel();
             _pauseGate?.Set();
-            CancelOperationMenuItem.Header = "Abort _Now";
+            UpdateCancelControls("Abort _Now", true);
             LogMessage(_saveProgressOnCancel
                 ? "Stopping after active file(s) finish (completed hashes will be saved)..."
                 : "Stopping after active file(s) finish (progress from this run will be discarded)...");
@@ -4269,16 +4443,18 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Formats a summary line reporting average byte throughput, total bytes hashed, and hashing duration.
+    /// Formats a summary line reporting average byte throughput, total bytes hashed, hashing duration, and worker thread count.
     /// </summary>
     /// <param name="totalBytes">Total bytes successfully hashed.</param>
     /// <param name="elapsed">Elapsed duration of the hashing phase.</param>
+    /// <param name="workerThreads">Number of worker threads used during hashing.</param>
     /// <returns>A formatted throughput summary string for the status log.</returns>
-    private static string FormatThroughputSummary(long totalBytes, TimeSpan elapsed)
+    private static string FormatThroughputSummary(long totalBytes, TimeSpan elapsed, int workerThreads)
     {
         double seconds = Math.Max(0.001, elapsed.TotalSeconds);
         long bytesPerSec = (long)Math.Round(totalBytes / seconds);
-        return $"Average throughput: {FormatFileSize(bytesPerSec)}/s ({FormatFileSize(totalBytes)} in {FormatElapsed(elapsed)})";
+        string threadLabel = workerThreads == 1 ? "1 thread" : $"{workerThreads} threads";
+        return $"Average throughput: {FormatFileSize(bytesPerSec)}/s ({FormatFileSize(totalBytes)} in {FormatElapsed(elapsed)}, {threadLabel})";
     }
 
     internal static string FormatTimeSpan(TimeSpan t)

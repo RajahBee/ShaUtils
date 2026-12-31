@@ -17,6 +17,7 @@ public sealed class CreateRunTracker
         public int RemainingFiles { get; set; } = remainingFiles;
         public ConcurrentDictionary<string, string> CompletedHashes { get; } = new(StringComparer.OrdinalIgnoreCase);
         public bool Flushed { get; set; }
+        public bool FlushFailed { get; set; }
         public bool HasSnapshot { get; set; }
         public bool HadPreExistingManifest { get; set; }
         public byte[]? PreExistingBytes { get; set; }
@@ -131,7 +132,7 @@ public sealed class CreateRunTracker
             _suppressFlushing = false;
             foreach (DirectoryState dirState in _directories.Values)
             {
-                if (dirState.RemainingFiles == 0 && !dirState.Flushed && !dirState.CompletedHashes.IsEmpty)
+                if (dirState.RemainingFiles == 0 && !dirState.Flushed && !dirState.FlushFailed && !dirState.CompletedHashes.IsEmpty)
                 {
                     FlushDirectoryLocked(dirState, errorBag);
                 }
@@ -153,7 +154,7 @@ public sealed class CreateRunTracker
             _suppressFlushing = false;
             foreach (DirectoryState dirState in _directories.Values)
             {
-                if (!dirState.Flushed && !dirState.CompletedHashes.IsEmpty)
+                if (!dirState.Flushed && !dirState.FlushFailed && !dirState.CompletedHashes.IsEmpty)
                 {
                     FlushDirectoryLocked(dirState, errorBag);
                 }
@@ -236,7 +237,7 @@ public sealed class CreateRunTracker
             if (dirState.RemainingFiles == 0)
             {
                 _completedFolderCount++;
-                if (!_suppressFlushing && !dirState.Flushed && !dirState.CompletedHashes.IsEmpty)
+                if (!_suppressFlushing && !dirState.Flushed && !dirState.FlushFailed && !dirState.CompletedHashes.IsEmpty)
                 {
                     FlushDirectoryLocked(dirState, errorBag);
                 }
@@ -293,6 +294,8 @@ public sealed class CreateRunTracker
         }
         catch (Exception ex)
         {
+            // Mark the failure so FlushCompletedPendingDirectories and end-of-run FlushAllPendingDirectories do not retry and log duplicate errors.
+            dirState.FlushFailed = true;
             errorBag.Add($"Error writing {dirState.Sha256FilePath}: {ex.Message}");
         }
     }

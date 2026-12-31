@@ -1,0 +1,79 @@
+<Window x:Class="ShaUtils.BenchmarkProgressDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Benchmarking Drive"
+        Width="440"
+        SizeToContent="Height"
+        ResizeMode="NoResize"
+        WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False"
+        Background="{DynamicResource WindowBackgroundBrush}"
+        Foreground="{DynamicResource PrimaryTextBrush}"
+        ContentRendered="Window_ContentRendered"
+        Closing="Window_Closing">
+    <Grid Margin="18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <TextBlock x:Name="HeaderTextBlock"
+                   Grid.Row="0"
+                   FontWeight="Bold"
+                   FontSize="14"
+                   TextWrapping="Wrap"
+                   Margin="0,0,0,6"/>
+
+        <TextBlock x:Name="StatusTextBlock"
+                   Grid.Row="1"
+                   FontSize="12.5"
+                   Foreground="{DynamicResource SecondaryTextBrush}"
+                   TextTrimming="CharacterEllipsis"
+                   Margin="0,0,0,12"/>
+
+        <!-- Custom marquee track using theme brushes because ControlStyles.xaml ProgressBar omits PART_GlowRect -->
+        <Border Grid.Row="2"
+                Height="14"
+                CornerRadius="2"
+                ClipToBounds="True"
+                Background="{DynamicResource ProgressBarBackgroundBrush}"
+                BorderBrush="{DynamicResource BorderBrushKey}"
+                BorderThickness="1"
+                Margin="0,0,0,14">
+            <Border Width="110"
+                    CornerRadius="1"
+                    HorizontalAlignment="Left"
+                    Background="{DynamicResource ProgressBarForegroundBrush}">
+                <Border.RenderTransform>
+                    <TranslateTransform x:Name="MarqueeTransform" X="-110"/>
+                </Border.RenderTransform>
+                <Border.Triggers>
+                    <EventTrigger RoutedEvent="FrameworkElement.Loaded">
+                        <BeginStoryboard>
+                            <Storyboard RepeatBehavior="Forever">
+                                <DoubleAnimation Storyboard.TargetName="MarqueeTransform"
+                                                 Storyboard.TargetProperty="X"
+                                                 From="-110"
+                                                 To="410"
+                                                 Duration="0:0:1.2"/>
+                            </Storyboard>
+                        </BeginStoryboard>
+                    </EventTrigger>
+                </Border.Triggers>
+            </Border>
+        </Border>
+
+        <Button x:Name="CancelButton"
+                Grid.Row="3"
+                Content="Cancel"
+                Style="{StaticResource CancelActionButtonStyle}"
+                FontWeight="SemiBold"
+                MinWidth="95"
+                Padding="12,4"
+                IsCancel="True"
+                HorizontalAlignment="Right"
+                Click="CancelButton_Click"/>
+    </Grid>
+</Window>

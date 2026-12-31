@@ -83,6 +83,7 @@ public partial class VerifyResultsDialog : Window
     /// <param name="totalBytesHashed">Total bytes read and hashed during the verification phase.</param>
     /// <param name="hashingElapsed">Elapsed duration of the active hashing phase.</param>
     /// <param name="totalElapsed">Total elapsed wall-clock duration of the Verify operation.</param>
+    /// <param name="workerThreads">Number of worker threads used during hashing.</param>
     /// <param name="savedLogFilePath">Full path of the saved summary verification log file, or <see langword="null"/> if none was written.</param>
     /// <param name="initialSaveDirectory">Last directory used to save a log or report file, if any.</param>
     public VerifyResultsDialog(
@@ -97,6 +98,7 @@ public partial class VerifyResultsDialog : Window
         long totalBytesHashed,
         TimeSpan hashingElapsed,
         TimeSpan totalElapsed,
+        int workerThreads,
         string? savedLogFilePath,
         string? initialSaveDirectory = null)
     {
@@ -149,6 +151,7 @@ public partial class VerifyResultsDialog : Window
             totalBytesHashed,
             hashingElapsed,
             totalElapsed,
+            workerThreads,
             savedLogFilePath,
             int.MaxValue);
 
@@ -164,6 +167,7 @@ public partial class VerifyResultsDialog : Window
             totalBytesHashed,
             hashingElapsed,
             totalElapsed,
+            workerThreads,
             savedLogFilePath,
             MaxDisplayedItemsPerCategory);
 
@@ -187,6 +191,7 @@ public partial class VerifyResultsDialog : Window
     /// <param name="totalBytesHashed">Total bytes hashed across checked files.</param>
     /// <param name="hashingElapsed">Elapsed duration of active hashing.</param>
     /// <param name="totalElapsed">Total wall-clock elapsed duration.</param>
+    /// <param name="workerThreads">Number of worker threads used during hashing.</param>
     /// <param name="savedLogFilePath">Optional path to the saved drive-root summary log.</param>
     /// <param name="maxItemsPerCategory">Maximum number of paths emitted per category.</param>
     /// <returns>Formatted plain-text report suitable for monospace display or file export.</returns>
@@ -202,6 +207,7 @@ public partial class VerifyResultsDialog : Window
         long totalBytesHashed,
         TimeSpan hashingElapsed,
         TimeSpan totalElapsed,
+        int workerThreads,
         string? savedLogFilePath,
         int maxItemsPerCategory)
     {
@@ -245,7 +251,8 @@ public partial class VerifyResultsDialog : Window
         {
             double seconds = Math.Max(0.001, hashingElapsed.TotalSeconds);
             long bytesPerSec = (long)Math.Round(totalBytesHashed / seconds);
-            sb.AppendLine($"{"Throughput:",-30} {MainWindow.FormatFileSize(bytesPerSec)}/s ({MainWindow.FormatFileSize(totalBytesHashed)} in {MainWindow.FormatElapsed(hashingElapsed)})");
+            string threadLabel = workerThreads == 1 ? "1 thread" : $"{workerThreads} threads";
+            sb.AppendLine($"{"Throughput:",-30} {MainWindow.FormatFileSize(bytesPerSec)}/s ({MainWindow.FormatFileSize(totalBytesHashed)} in {MainWindow.FormatElapsed(hashingElapsed)}, {threadLabel})");
         }
         else
         {

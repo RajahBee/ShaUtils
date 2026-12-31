@@ -34,5 +34,7 @@
     <SolidColorBrush x:Key="LogWarningBrush" Color="#5C3B00"/>
     <SolidColorBrush x:Key="FolderIconBrush" Color="#7A4E1D"/>
     <SolidColorBrush x:Key="CancelActiveBrush" Color="#F2C94C"/>
-    <SolidColorBrush x:Key="CancelActiveTextBrush" Color="#1E150C"/>
+    <SolidColorBrush x:Key="CancelActiveHoverBrush" Color="#F7D56B"/>
+    <SolidColorBrush x:Key="CancelActivePressedBrush" Color="#DDB236"/>
+    <SolidColorBrush x:Key="CancelActiveTextBrush" Color="#4A0404"/>
 </ResourceDictionary>
